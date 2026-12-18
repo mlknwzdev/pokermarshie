@@ -99,4 +99,6 @@ Browser ── HTTPS ──> Caddy ──> pokermarshie container (node:http, no
                                  src/engine/evaluator.js, cards.js, bot.js
 ```
 
+Conventions: every file starts with the header block from the workflow guide, except `package.json` (JSON allows no comments; its fields name, version and description serve as the header).
+
 See `docs/DESIGN_v1.1.0.md` for rules and decisions, and `docs/FEATURES.md` for the features record.

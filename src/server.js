@@ -15,7 +15,7 @@
  *                 (at most DRAIN_MAX_SECONDS), then stop.
  *               Settings: see src/config.js.
  * Dependencies: node:http, node:path, node:perf_hooks, ./config.js, ./log.js, ./lobby.js, ./http/*
- * Change log:   2.0.0 2026-12-18 split into modules, limits, structured logs, drain mode (PKG-002)
+ * Change log:   2.0.0 2026-12-18 includes the PKG-001 review fixes (H1 handler guard); split into modules, limits, structured logs, drain mode (PKG-002)
  *               1.0.0 2026-12-18 first version
  * Architecture: Browser <-> Caddy (TLS) <-> this service (container, no published port).
  */
@@ -45,6 +45,16 @@ function createApp(config, log, { clock } = {}) {
   lobby.on('tournament', (e) => log.info(`tournament ${e.event}`, { tournamentId: e.id, format: e.format, humans: e.humans }));
 
   const server = http.createServer((req, res) => {
+    try {
+      handle(req, res);
+    } catch (e) {
+      // nothing thrown while handling one request may stop the process (and every game with it)
+      log.error('request handler failed', { err: e });
+      if (!res.headersSent) sendJson(res, 500, { error: 'Something went wrong on the server' }); else res.destroy();
+    }
+  });
+
+  function handle(req, res) {
     let url;
     try { url = new URL(req.url, 'http://localhost'); } catch { return sendJson(res, 400, { error: 'Bad request' }); }
     if (url.pathname === '/healthz') {
@@ -59,7 +69,7 @@ function createApp(config, log, { clock } = {}) {
     if (url.pathname.startsWith('/api/')) return routes(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, HEAD' });
     return serveStatic(req, res, url);
-  });
+  }
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 20_000;
   server.requestTimeout = 30_000;

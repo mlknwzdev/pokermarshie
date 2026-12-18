@@ -17,7 +17,7 @@
  * Dependencies: ./cards.js, ./evaluator.js
  * Change log:   1.1.0 2026-12-18 cumulative short all-in raises reopen betting (PKG-002)
  *               1.0.0 2026-12-18 first version
- * Architecture: Owned by table.js (one Hand per dealt hand). No I/O.
+ * Architecture: Owned by Table in tournament.js (one Hand per dealt hand). No I/O.
  */
 'use strict';
 

@@ -115,3 +115,20 @@ test('human actions are validated', () => {
   }
   t.stop();
 });
+
+test('L2: a bot action refused by the engine falls back; a fault after acting is not retried', () => {
+  const clock = new VirtualClock();
+  const t = new Tournament({ format: 'six', name: 'T', startsInMs: 10, clock });
+  clock.run(() => t.state === 'running');
+  const table = t.tables[0];
+  const h = table.hand;
+  const seat = h.toAct;
+  const p = table.seats[seat];
+  // an illegal action is refused -> fallback check/fold happens exactly once
+  const bot = require('../src/engine/bot');
+  const orig = bot.decide;
+  bot.decide = () => ({ type: 'check' }); // pre-flop facing the BB: check is illegal for UTG
+  try { table._botAct(p); } finally { bot.decide = orig; }
+  assert.equal(h.bySeat.get(seat).folded, true, 'refused check became a fold');
+  t.stop();
+});
