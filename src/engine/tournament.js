@@ -15,6 +15,7 @@
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
  * Change log:   1.1.0 2026-12-18 cancel() for drain; fault isolation also on the request path (L-a) (PKG-002)
+ *               (review L3: fail() only from registering/running; a failed registering game is replaced)
  *               1.0.2 2026-12-18 fault isolation at timer boundaries: an error ends that game only (review N4)
  *               1.0.1 2026-12-18 review fixes: bot fallback only when the action was refused (L2),
  *               deterministic tie rule for same-hand busts (L3)
@@ -484,7 +485,7 @@ class Tournament extends EventEmitter {
 
   /** An unexpected error inside this game: stop it, keep the rest of the server running. */
   fail(err) {
-    if (this.state === 'failed') return;
+    if (this.state !== 'registering' && this.state !== 'running') return;   // already ended: keep its outcome
     this.stop();
     this.state = 'failed';
     this.endReason = 'This game stopped because of an error on the server. We are sorry for the interruption.';

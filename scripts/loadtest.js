@@ -1,6 +1,6 @@
 /*
  * Component:    PokerMarshie tooling
- * File:         scripts/loadtest.js
+ * File:         scripts/loadtest.js   (server: /opt/pokermarshie/scripts/loadtest.js, run from a client machine)
  * Purpose:      Load test: many live streams watching games plus API traffic, measuring
  *               latency percentiles and the server's own health metrics.
  * Version:      1.0.0
@@ -13,6 +13,7 @@
  *               stream events received, errors, and /healthz before and after.
  * Dependencies: node:http (standard library only)
  * Change log:   1.0.0 2026-12-18 first version (PKG-002)
+ * Architecture: Tool outside the service; talks to it over HTTP like a browser would.
  */
 'use strict';
 

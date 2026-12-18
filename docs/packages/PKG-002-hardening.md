@@ -1,6 +1,15 @@
 # PKG-002 hardening
 
-<!-- Component: PokerMarshie · File: docs/packages/PKG-002-hardening.md · Version: 1.0.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
+<!--
+  Component:    PokerMarshie docs
+  File:         docs/packages/PKG-002-hardening.md
+  Purpose:      Work-package instruction for PKG-002
+  Version:      1.0.1
+  Last updated: 2026-12-18
+  Author:       Claude (architect)
+  Change log:   1.0.1 2026-12-18 full header (review L6); 1.0.0 2026-12-18 first version
+  Architecture: Documentation only.
+-->
 
 Mode: code only. Base: claude/sng-holdem-v1 (PKG-001). Money review: not needed (no money, pricing, auth or migrations; play chips only).
 

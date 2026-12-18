@@ -204,3 +204,50 @@ test('drain: switch off stops at once; switch on lets a game with a player finis
     await app.stop({ drain: false });
   }
 });
+
+test('M1: a client holding a half-sent request cannot block shutdown (switch off)', async () => {
+  const { spawn } = require('node:child_process');
+  const net = require('node:net');
+  const path = require('node:path');
+  const port = 18000 + Math.floor(Math.random() * 1000);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], { env: { ...process.env, PORT: String(port), DRAIN_ON_SHUTDOWN: '0', MAX_BOT_ONLY_GAMES: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  await new Promise((r) => child.stdout.on('data', (d) => { if (String(d).includes('listening')) r(); }));
+  const sock = net.connect(port, '127.0.0.1');
+  await new Promise((r) => sock.on('connect', r));
+  sock.write('POST /api/session HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"na');
+  sock.on('error', () => {});
+  await new Promise((r) => setTimeout(r, 200));
+  const t0 = Date.now();
+  child.kill('SIGTERM');
+  const code = await new Promise((r) => child.on('exit', r));
+  sock.destroy();
+  assert.ok(Date.now() - t0 < 6000, `exited after ${Date.now() - t0} ms`);
+  assert.equal(code, 0);
+});
+
+test('L1/L2: urgent table updates are not held back; spectators see the final state', async () => {
+  const { SseHub } = require('../src/http/sse');
+  const { EventEmitter } = require('node:events');
+  const table = { id: 'aaaaaaaa-t1', players: [], view: () => ({ phase: table.phase }), phase: 'hand' };
+  const tour = { id: 'aaaaaaaa', tables: [table], summary: () => ({ tables: [{ id: table.id }], you: null }) };
+  const lobby = Object.assign(new EventEmitter(), {
+    get: (id) => (id === 'aaaaaaaa' ? tour : null), tableById: () => table, userByToken: () => null,
+    list: () => [], activeEntryOf: () => null, entriesOf: () => [],
+  });
+  const hub = new SseHub({ lobby, log: silent, maxPerIp: 5, maxTotal: 5 });
+  const writes = [];
+  const c = { res: { write: (s) => writes.push([Date.now(), s]), writableLength: 0 }, dirty: {}, tableId: table.id, tournamentId: 'aaaaaaaa', dead: false, close() {} };
+  hub.clients.add(c);
+  lobby.emit('update', { tournamentId: 'bbbbbbbb' });      // unrelated: arms a 1 s lobby flush
+  const t0 = Date.now();
+  lobby.emit('update', { tournamentId: 'aaaaaaaa', tableId: table.id });
+  await new Promise((r) => setTimeout(r, 150));
+  const tableWrite = writes.find(([, s]) => s.startsWith('event: table'));
+  assert.ok(tableWrite && tableWrite[0] - t0 < 120, 'table update flushed quickly');
+  table.phase = 'closed';
+  lobby.emit('update', { tournamentId: 'aaaaaaaa' });       // tournament-level (e.g. finished)
+  await new Promise((r) => setTimeout(r, 350));
+  const last = writes.filter(([, s]) => s.startsWith('event: table')).pop()[1];
+  assert.match(last, /"phase":"closed"/);
+  hub.closeAll();
+});

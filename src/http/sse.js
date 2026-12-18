@@ -2,7 +2,7 @@
  * Component:    PokerMarshie web service
  * File:         src/http/sse.js   (server: /opt/pokermarshie/src/http/sse.js)
  * Purpose:      Live-update hub: one Server-Sent Events stream per browser tab.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Game events only mark a stream "dirty"; each stream is flushed on its own
@@ -13,7 +13,10 @@
  *               Seated players get their own view (their hole cards). Streams are capped
  *               per client IP and in total. Slow clients whose socket buffer fills are dropped.
  * Dependencies: ./util.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
+ * Change log:   1.0.1 2026-12-18 review fixes: an urgent update re-arms a slower pending flush (L1);
+ *               tournament-level events refresh the spectator cache of all its tables (L2);
+ *               version maps pruned with the lobby (L5)
+ *               1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
  * Architecture: Created by server.js; listens to Lobby 'update' events.
  */
 'use strict';
@@ -33,6 +36,8 @@ class SseHub {
     this.cache = { lobby: null, spectator: new Map() };
     this._onUpdate = (e) => this._update(e);
     lobby.on('update', this._onUpdate);
+    this._pruneTimer = setInterval(() => this._prune(), 60_000);
+    this._pruneTimer.unref?.();
   }
 
   get size() { return this.clients.size; }
@@ -76,13 +81,31 @@ class SseHub {
     for (const c of this.clients) this._mark(c, { lobby: true });
   }
 
-  closeAll() { for (const c of [...this.clients]) { try { c.res.end(); } catch { /* ignore */ } c.close(); } }
+  closeAll() {
+    clearInterval(this._pruneTimer);
+    for (const c of [...this.clients]) { try { c.res.end(); } catch { /* ignore */ } c.close(); }
+  }
+
+  /** Forget versions and cached views of tournaments the lobby no longer holds. */
+  _prune() {
+    for (const id of this.version.tournament.keys()) if (!this.lobby.get(id)) this.version.tournament.delete(id);
+    for (const id of [...this.version.table.keys(), ...this.cache.spectator.keys()]) {
+      if (!this.lobby.get(id.split('-t')[0])) { this.version.table.delete(id); this.cache.spectator.delete(id); }
+    }
+  }
+
+  _bumpTable(id) { this.version.table.set(id, (this.version.table.get(id) || 0) + 1); }
 
   // ---------- internals ----------
   _update(e) {
     this.version.lobby++;
     if (e.tournamentId) this.version.tournament.set(e.tournamentId, (this.version.tournament.get(e.tournamentId) || 0) + 1);
-    if (e.tableId) this.version.table.set(e.tableId, (this.version.table.get(e.tableId) || 0) + 1);
+    if (e.tableId) this._bumpTable(e.tableId);
+    else if (e.tournamentId) {
+      // tournament-level change (finish, bust, merge, cancel): every table view of it may be stale
+      const t = this.lobby.get(e.tournamentId);
+      if (t) for (const tb of t.tables) this._bumpTable(tb.id);
+    }
     for (const c of this.clients) {
       const d = { lobby: true };
       if (e.tournamentId && e.tournamentId === c.tournamentId) { d.tournament = true; if (!e.tableId) d.table = true; }
@@ -93,8 +116,13 @@ class SseHub {
 
   _mark(c, what, delay) {
     Object.assign(c.dirty, what);
-    if (c.timer) return;
     const ms = delay ?? (c.dirty.table ? FLUSH_MS.table : c.dirty.tournament ? FLUSH_MS.tournament : FLUSH_MS.lobby);
+    const due = Date.now() + ms;
+    if (c.timer) {
+      if (c.due <= due) return;          // the pending flush is soon enough
+      clearTimeout(c.timer);             // a more urgent update: bring the flush forward
+    }
+    c.due = due;
     c.timer = setTimeout(() => { c.timer = null; this._flush(c); }, ms);
   }
 

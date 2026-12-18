@@ -15,7 +15,8 @@
  *                 (at most DRAIN_MAX_SECONDS), then stop.
  *               Settings: see src/config.js.
  * Dependencies: node:http, node:path, node:perf_hooks, ./config.js, ./log.js, ./lobby.js, ./http/*
- * Change log:   2.0.0 2026-12-18 includes the PKG-001 review fixes (H1 handler guard); split into modules, limits, structured logs, drain mode (PKG-002)
+ * Change log:   2.0.0 2026-12-18 bounded shutdown: connections closed after a 3 s grace (review M1);
+ *               failed games logged at error level with the error (L4); includes the PKG-001 review fixes (H1 handler guard); split into modules, limits, structured logs, drain mode (PKG-002)
  *               1.0.0 2026-12-18 first version
  * Architecture: Browser <-> Caddy (TLS) <-> this service (container, no published port).
  */
@@ -32,6 +33,8 @@ const { createRoutes } = require('./http/routes');
 const { createStatic } = require('./http/static');
 const { sendJson } = require('./http/util');
 
+const SHUTDOWN_GRACE_MS = 3000;
+
 function createApp(config, log, { clock } = {}) {
   const realClock = clock || { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (h) => clearTimeout(h) };
   const lobby = new Lobby(config, realClock);
@@ -42,7 +45,11 @@ function createApp(config, log, { clock } = {}) {
   loopDelay.enable();
   const startedAt = Date.now();
 
-  lobby.on('tournament', (e) => log.info(`tournament ${e.event}`, { tournamentId: e.id, format: e.format, humans: e.humans }));
+  lobby.on('tournament', (e) => {
+    const fields = { tournamentId: e.id, format: e.format, humans: e.humans };
+    if (e.event === 'failed') log.error('tournament failed', { ...fields, err: e.err });
+    else log.info(`tournament ${e.event}`, fields);
+  });
 
   const server = http.createServer((req, res) => {
     try {
@@ -91,7 +98,16 @@ function createApp(config, log, { clock } = {}) {
     lobby.stop();
     hub.closeAll();
     loopDelay.disable();
-    await new Promise((r) => server.close(() => r()));
+    // Stop accepting, close idle keep-alive sockets, then give in-flight requests a short grace
+    // period. After it, every remaining connection is destroyed, so no client (for example one that
+    // never finishes sending its request) can hold up a restart.
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; clearTimeout(hard); resolve(); } };
+      const hard = setTimeout(() => { server.closeAllConnections(); finish(); }, SHUTDOWN_GRACE_MS);
+      server.close(finish);
+      server.closeIdleConnections();
+    });
   }
 
   return { server, lobby, hub, stop };
@@ -113,6 +129,9 @@ function main() {
     stopping = true;
     log.info('shutdown requested', { sig });
     app.stop({ drain: true }).then(() => process.exit(0), (e) => { log.error('shutdown failed', { err: e }); process.exit(1); });
+    // last line of defence: never outlive the drain limit by more than a few seconds
+    const limit = (config.drainOnShutdown ? config.drainMaxMs : 0) + SHUTDOWN_GRACE_MS + 5000;
+    setTimeout(() => { log.error('shutdown took too long, exiting', { limitMs: limit }); process.exit(1); }, limit).unref();
   };
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);

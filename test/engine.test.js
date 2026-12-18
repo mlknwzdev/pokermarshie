@@ -2,11 +2,12 @@
  * Component:    PokerMarshie tests
  * File:         test/engine.test.js
  * Purpose:      Hand evaluator and single-hand rules (blinds, raises, side pots, refunds).
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert (standard library only)
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.1.0 2026-12-18 cumulative short-raise tests (PKG-002)
+ *               1.0.0 2026-12-18 first version
  */
 'use strict';
 
