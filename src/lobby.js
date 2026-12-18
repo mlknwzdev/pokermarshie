@@ -1,0 +1,163 @@
+/*
+ * Component:    PokerMarshie lobby
+ * File:         src/lobby.js   (server: /opt/pokermarshie/src/lobby.js)
+ * Purpose:      Keeps one open Sit & Go per format registering at all times, tracks
+ *               players' sessions, enforces one active tournament per player and
+ *               prunes finished tournaments.
+ * Version:      1.0.2
+ * Last updated: 2026-12-18
+ * Author:       Claude (architect)
+ * Description:  When a Sit & Go starts, a fresh one of the same format opens. If its
+ *               timer ends with no human registered it only starts when fewer than
+ *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
+ *               restarts (keeps CPU bounded while still giving the lobby live tables).
+ * Dependencies: node:events, node:crypto, ./engine/tournament.js
+ * Change log:   1.0.2 2026-12-18 evictIdleSession (review N3); failed games pruned and shown (N4)
+ *               1.0.1 2026-12-18 review fix M2: name check by index, idle sessions forgotten after 2 h
+ *               1.0.0 2026-12-18 first version
+ * Architecture: Single instance created by server.js; holds all game state in memory.
+ */
+'use strict';
+
+const { EventEmitter } = require('node:events');
+const { randomBytes, randomUUID } = require('node:crypto');
+const { Tournament, FORMATS } = require('./engine/tournament');
+const { BOT_NAMES } = require('./engine/bot');
+
+const NAME_RE = /^[A-Za-z0-9_\- ]{2,16}$/;
+
+class Lobby extends EventEmitter {
+  constructor(config, clock) {
+    super();
+    this.config = config;
+    this.clock = clock;
+    this.tournaments = new Map();
+    this.sessions = new Map();   // token -> user
+    this.names = new Set();      // lower-case names in use
+    this.counters = {};
+    for (const key of Object.keys(FORMATS)) this.counters[key] = 0;
+    for (const key of Object.keys(FORMATS)) this._open(key);
+    this._pruneTimer = setInterval(() => this._prune(), 60_000);
+    this._pruneTimer.unref?.();
+  }
+
+  // ---------- sessions ----------
+  createSession(rawName) {
+    const name = String(rawName || '').trim().replace(/\s+/g, ' ');
+    if (!NAME_RE.test(name)) return { error: 'Name must be 2-16 letters, digits, spaces, - or _' };
+    const lower = name.toLowerCase();
+    if (BOT_NAMES.some((b) => b.toLowerCase() === lower) || lower.startsWith('bot')) return { error: 'That name is reserved for AI players' };
+    if (this.names.has(lower)) return { error: 'That name is taken' };
+    const token = randomBytes(24).toString('hex');
+    const user = { id: `u-${randomUUID().slice(0, 12)}`, name, token, createdAt: Date.now(), lastSeen: Date.now() };
+    this.sessions.set(token, user);
+    this.names.add(lower);
+    return { user };
+  }
+  /** Make room for a new player: drop the longest-idle session not in a live game. */
+  evictIdleSession() {
+    let victim = null;
+    for (const [tok, u] of this.sessions) {
+      if (this.activeEntryOf(u.id)) continue;
+      if (!victim || u.lastSeen < victim[1].lastSeen) victim = [tok, u];
+    }
+    if (!victim) return false;
+    this.sessions.delete(victim[0]);
+    this.names.delete(victim[1].name.toLowerCase());
+    return true;
+  }
+
+  userByToken(token) {
+    const u = token ? this.sessions.get(token) : null;
+    if (u) u.lastSeen = Date.now();
+    return u || null;
+  }
+
+  // ---------- tournaments ----------
+  _open(format) {
+    const f = FORMATS[format];
+    const n = ++this.counters[format];
+    const t = new Tournament({
+      format, name: `${f.label} Sit & Go #${n}`, startsInMs: this.config.registrationMs, clock: this.clock,
+      opts: { levelMs: this.config.levelMs, actionMs: this.config.actionMs },
+      botOnlyAllowed: () => this.botOnlyRunning() < this.config.maxBotOnlyGames && this.running().length < this.config.maxRunning,
+    });
+    t.on('update', (e) => this.emit('update', e));
+    t.on('started', () => { this._open(format); this.emit('update', { lobby: true }); });
+    t.on('finished', () => this.emit('update', { lobby: true }));
+    t.on('failed', (err) => { console.error(`tournament ${t.id} failed`, err); this.emit('update', { lobby: true }); });
+    this.tournaments.set(t.id, t);
+    this.emit('update', { lobby: true });
+    return t;
+  }
+
+  running() { return [...this.tournaments.values()].filter((t) => t.state === 'running'); }
+  botOnlyRunning() { return this.running().filter((t) => t.humans.length === 0).length; }
+
+  activeEntryOf(userId) {
+    for (const t of this.tournaments.values()) {
+      if (t.state !== 'registering' && t.state !== 'running') continue;
+      const p = t.players.find((x) => x.id === userId);
+      if (p && p.place == null) return t;
+    }
+    return null;
+  }
+
+  register(user, tournamentId) {
+    const t = this.tournaments.get(tournamentId);
+    if (!t) return 'Tournament not found';
+    const active = this.activeEntryOf(user.id);
+    if (active && active !== t) return `You are already in ${active.name}`;
+    if (t.state === 'registering' && t.players.length + 1 > t.f.maxPlayers) return 'Tournament is full';
+    if (t.state === 'registering' && this.running().length >= this.config.maxRunning) return 'The server is at capacity, please try again shortly';
+    const err = t.register(user);
+    // a full Sit & Go may start early if configured; otherwise it still waits for its timer
+    if (!err && this.config.startWhenFull && t.players.length === t.f.maxPlayers) t.start();
+    return err;
+  }
+
+  unregister(user, tournamentId) {
+    const t = this.tournaments.get(tournamentId);
+    if (!t) return 'Tournament not found';
+    return t.unregister(user.id);
+  }
+
+  get(id) { return this.tournaments.get(id) || null; }
+
+  tableById(tableId) {
+    const tid = String(tableId).split('-t')[0];
+    const t = this.tournaments.get(tid);
+    return t ? t.tables.find((x) => x.id === tableId) || null : null;
+  }
+
+  list(viewerId) {
+    const order = { registering: 0, running: 1, finished: 2 };
+    return [...this.tournaments.values()]
+      .sort((a, b) => order[a.state] - order[b.state] || a.f.maxPlayers - b.f.maxPlayers || a.startsAt - b.startsAt)
+      .map((t) => {
+        const s = t.summary(viewerId);
+        // lobby rows are light: no per-player lists
+        delete s.leaderboard; delete s.places;
+        return s;
+      });
+  }
+
+  _prune() {
+    const keepMs = this.config.keepFinishedMs;
+    for (const [id, t] of this.tournaments) {
+      if ((t.state === 'finished' || t.state === 'failed') && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
+    }
+    // forget sessions idle for 2 h that are not in a live tournament
+    const cutoff = Date.now() - 2 * 3600_000;
+    for (const [tok, u] of this.sessions) {
+      if (u.lastSeen < cutoff && !this.activeEntryOf(u.id)) { this.sessions.delete(tok); this.names.delete(u.name.toLowerCase()); }
+    }
+  }
+
+  stop() {
+    clearInterval(this._pruneTimer);
+    for (const t of this.tournaments.values()) t.stop();
+  }
+}
+
+module.exports = { Lobby };

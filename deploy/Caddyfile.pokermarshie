@@ -1,0 +1,37 @@
+# Component:    PokerMarshie deploy
+# File:         deploy/Caddyfile.pokermarshie   (server: imported by the existing Caddyfile)
+# Purpose:      Public route to the game. Applying it is the PM's decision (proxy/public route change).
+# Version:      1.0.0
+# Last updated: 2026-12-18
+# Author:       Claude (architect)
+# Description:  Replace poker.example.com with the real host name. Two options for the upstream:
+#               A) Caddy runs in Docker: attach the Caddy container to the `pokermarshie_edge`
+#                  network once (docker network connect pokermarshie_edge <caddy-container>)
+#                  and keep `reverse_proxy pokermarshie:8080`.
+#               B) Caddy runs on the host: it cannot resolve container names; see README
+#                  "Caddy on the host" for the loopback-only alternative.
+#               /healthz is internal and blocked here. flush_interval -1 keeps the live
+#               (Server-Sent Events) stream unbuffered.
+# Change log:   1.0.0 2026-12-18 first version
+poker.example.com {
+	# compress everything except the live stream (compression would buffer it)
+	@compressible not path /api/stream
+	encode @compressible zstd gzip
+
+	@internal path /healthz /healthz/*
+	respond @internal 404
+
+	reverse_proxy pokermarshie:8080 {
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/pokermarshie.log
+	}
+}
