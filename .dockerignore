@@ -1,0 +1,7 @@
+.git
+.env
+test
+docs
+deploy
+scripts
+*.md

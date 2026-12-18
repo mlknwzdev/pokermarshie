@@ -1,0 +1,36 @@
+# Component:    PokerMarshie deploy
+# File:         docker-compose.yml   (server: /opt/pokermarshie/docker-compose.yml)
+# Purpose:      Runs the game container on the server.
+# Version:      1.0.0
+# Last updated: 2026-12-18
+# Author:       Claude (architect)
+# Description:  No published ports: the only way in is Caddy, which must be on the
+#               `pokermarshie_edge` network (see deploy/Caddyfile.pokermarshie).
+#               Uses its own network name so it never touches another project's network.
+# Change log:   1.0.0 2026-12-18 first version
+services:
+  pokermarshie:
+    build: .
+    image: pokermarshie:latest
+    container_name: pokermarshie
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.5
+    networks:
+      - pokermarshie_edge
+    # no `ports:` on purpose
+
+networks:
+  pokermarshie_edge:
+    name: pokermarshie_edge

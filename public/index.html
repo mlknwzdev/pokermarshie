@@ -1,0 +1,47 @@
+<!doctype html>
+<!--
+  Component:    PokerMarshie web client
+  File:         public/index.html   (server: /opt/pokermarshie/public/index.html)
+  Purpose:      Single page shell for the lobby and table views.
+  Version:      1.0.0
+  Last updated: 2026-12-18
+  Author:       Claude (architect)
+  Dependencies: styles.css, app.js (no third-party code)
+  Change log:   1.0.0 2026-12-18 first version
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PokerMarshie: Texas Hold'em Sit &amp; Go</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">PokerMarshie</a>
+    <nav class="topnav">
+      <a href="#/">Lobby</a>
+      <a href="#/mine" id="nav-mine" hidden>My table</a>
+    </nav>
+    <div class="who" id="who"></div>
+  </header>
+  <main id="app"></main>
+
+  <dialog id="name-dialog">
+    <form method="dialog" id="name-form">
+      <h2>Pick a table name</h2>
+      <p>Other players see this name at the table.</p>
+      <label for="name-input">Name</label>
+      <input id="name-input" name="name" minlength="2" maxlength="16" autocomplete="nickname" required pattern="[A-Za-z0-9_\- ]{2,16}">
+      <p class="form-error" id="name-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" id="name-cancel">Cancel</button>
+        <button type="submit" class="btn brass">Take a seat</button>
+      </div>
+    </form>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

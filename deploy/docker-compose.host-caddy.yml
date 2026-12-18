@@ -1,0 +1,15 @@
+# Component:    PokerMarshie deploy
+# File:         deploy/docker-compose.host-caddy.yml
+# Purpose:      Only if Caddy runs directly on the host (not in Docker).
+# Version:      1.0.0
+# Last updated: 2026-12-18
+# Author:       Claude (architect)
+# Description:  Binds the game to the loopback address only, so it is reachable by the host's
+#               Caddy and not from the internet. Use with:
+#               docker compose -f docker-compose.yml -f deploy/docker-compose.host-caddy.yml up -d
+#               and in the Caddyfile: reverse_proxy 127.0.0.1:8081
+# Change log:   1.0.0 2026-12-18 first version
+services:
+  pokermarshie:
+    ports:
+      - "127.0.0.1:8081:8080"
