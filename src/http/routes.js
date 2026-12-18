@@ -76,6 +76,7 @@ function createRoutes({ lobby, hub, config, log }) {
     if (m) {
       const t = lobby.get(m[1]);
       if (!t) return sendJson(res, 404, { error: 'That game no longer exists' });
+      if (!t.autopilotQuota) return sendJson(res, 404, { error: 'Not found' });   // as before PKG-005b when switched off
       const model = typeof body.model === 'string' ? body.model : '';
       const err = t.setAutopilot(user.id, model, { clientKey: ip });
       if (err) return sendJson(res, 400, { error: err });

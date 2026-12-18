@@ -14,7 +14,7 @@
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
- * Change log:   1.3.0 2026-12-18 autopilot for a player's own seat (PKG-005b): shared model-turn routine,
+ * Change log:   1.3.0 2026-12-18 (review: switching off is always allowed; lines between hands kept) autopilot for a player's own seat (PKG-005b): shared model-turn routine,
  *               autopilot epoch in the stale check, owner presence, daily quotas, AI badge; unused when off
  *               1.2.0 2026-12-18 (review fixes: in-flight call cancelled on close; labels include presence;
  *               applied answers counted; presence per tournament) AI agent seats (PKG-005a): model decisions with settle-once inside the game
@@ -132,6 +132,7 @@ class Table {
       buttonSeat: this.buttonSeat, sb, bb, ante, handNo: this.t.handCounter,
     }).start();
     this.raisesThisStreet = 0;
+    if (this.pendingLog) { this.hand.log.unshift(...this.pendingLog); this.pendingLog = null; }
     this.phase = 'hand';
     this.lastResults = null;
     this._afterChange();
@@ -523,13 +524,13 @@ class Tournament extends EventEmitter {
     const p = this.players.find((x) => x.id === playerId && !x.isBot);
     if (!p || p.place != null) return 'You are not playing in this game';
     const now = this.clock.now();
-    if (p.autopilotChangedAt && now - p.autopilotChangedAt < 30_000) return 'You can change autopilot once every 30 seconds';
-    if (tier === 'off') {
+    if (tier === 'off') {                       // always allowed: it can only reduce spend
       if (!p.autopilot) return null;
       p.autopilotChangedAt = now;
       this._endAutopilot(p, null);
       return null;
     }
+    if (p.autopilotChangedAt && now - p.autopilotChangedAt < 30_000) return 'You can switch autopilot on once every 30 seconds';
     if (tier === 'sonnet' && this.agentTier !== 'sonnet') return 'Claude Sonnet autopilot is only available at Pro tables';
     if (p.sittingOut) return 'Press "I\'m back" first';
     if (!this.presence(p.id, this.id)) return 'Open the table to use autopilot';
@@ -559,7 +560,8 @@ class Tournament extends EventEmitter {
   _autopilotLog(p, line) {
     const table = this.tables.find((tb) => tb.id === p.tableId);
     if (!table) return;
-    if (table.hand) table.hand.log.push(line); else table.log.push(line);
+    if (table.hand) table.hand.log.push(line);
+    else (table.pendingLog || (table.pendingLog = [])).push(line);   // shown at the start of the next hand
   }
 
   sitIn(playerId) {

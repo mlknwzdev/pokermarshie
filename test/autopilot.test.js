@@ -4,11 +4,12 @@
  * Purpose:      Autopilot for a player's own seat (PKG-005b): switch rules, refusals, whole games played
  *               on autopilot, presence and quota endings, and the epoch race (answer arriving after the
  *               autopilot changed or the player acted).
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert, node:fs, node:os, node:path, ./helpers.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-005b)
+ * Change log:   1.1.0 2026-12-18 review: off always allowed, illegal action on autopilot, quota refusal, presence
+ *               1.0.0 2026-12-18 first version (PKG-005b)
  */
 'use strict';
 
@@ -84,7 +85,8 @@ test('refusals: unknown, not running, Sonnet at Standard, sitting out, not prese
   present = true;
   assert.equal(s.t.setAutopilot('u1', 'haiku'), null);
   assert.deepEqual(s.t.summary('u1').you.autopilot, 'haiku');
-  assert.match(s.t.setAutopilot('u1', 'off'), /once every 30 seconds/);
+  assert.equal(s.t.setAutopilot('u1', 'off'), null, 'switching off is always allowed');
+  assert.match(s.t.setAutopilot('u1', 'haiku'), /once every 30 seconds/, 'switching on again is limited');
   s.t.stop(); s.done();
 });
 
@@ -180,5 +182,35 @@ test('race: the player acts while the autopilot request is in flight -> their ac
   assert.deepEqual([hand.actions[foldIndex].seat, hand.actions[foldIndex].type], [seat, 'fold']);
   await s.clock.runAsync(() => table.hand !== hand || s.t.state !== 'running');   // the late answer's time passes
   assert.ok(hand.actions.slice(foldIndex + 1).every((a) => a.seat !== seat), 'nothing applied to the seat after the player acted');
+  s.t.stop(); s.done();
+});
+
+
+test('an illegal action while on autopilot: refused, autopilot off, the human timer takes over', async () => {
+  const s = setup({ delayMs: 4000 });
+  await s.clock.runAsync(() => s.t.state === 'running');
+  s.t.setAutopilot('u1', 'haiku');
+  await s.clock.runAsync(() => s.router.inflight > 0 && s.t.tables[0].hand && s.t.tables[0].hand.toAct === s.me().seat);
+  const table = s.t.tables[0];
+  const la = table.hand.legalActions(s.me().seat);
+  const illegal = la.canCheck ? { type: 'raise', amount: 1 } : { type: 'check' };
+  const err = table.humanAct('u1', illegal);
+  if (la.canCheck) assert.equal(err, null, 'a too-small raise is clamped, not refused');
+  else assert.ok(err, 'check refused when facing a bet');
+  assert.equal(s.me().autopilot, null);
+  if (err) assert.ok(table.turnEndsAt, 'human timer running');
+  s.t.stop(); s.done();
+});
+
+test('switching on is refused when the quota is used up; an autopilot player is not "present" for AI seats', async () => {
+  const s = setup({ env: { AUTOPILOT_DECISIONS_PER_DAY: '1' } });
+  await s.clock.runAsync(() => s.t.state === 'running');
+  assert.equal(s.t.humanPresent(), true);
+  s.t.setAutopilot('u1', 'haiku');
+  assert.equal(s.t.humanPresent(), false);
+  s.t.autopilotQuota.take(s.me());            // use the only decision
+  s.t._endAutopilot(s.me(), 'test');
+  s.me().autopilotChangedAt = 0;
+  assert.match(s.t.setAutopilot('u1', 'haiku'), /limit for today/);
   s.t.stop(); s.done();
 });
