@@ -3,11 +3,12 @@
  * File:         test/http.test.js
  * Purpose:      The running HTTP service: security checks, limits, sessions, hidden-card
  *               filtering on the live stream, drain mode.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert, node:http, ./helpers.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-002)
+ * Change log:   1.1.0 2026-12-18 M1 shutdown, L1/L2 live-update tests
+ *               1.0.0 2026-12-18 first version (PKG-002)
  */
 'use strict';
 

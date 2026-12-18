@@ -2,14 +2,15 @@
  * Component:    PokerMarshie tooling
  * File:         scripts/secret-scan.js
  * Purpose:      Block commits that contain secrets (keys, tokens, private keys, credentialed URLs).
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Scans tracked text files. Exit code 1 and a list of file:line on any hit.
  *               Prints the rule that matched, never the matched value. A false hit is fixed in
  *               the code, not by weakening these rules.
  * Dependencies: node:fs, node:path, node:child_process (standard library only)
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.0.1 2026-12-18 fail (exit 2) when the file list cannot be read or is empty (review N3)
+ *               1.0.0 2026-12-18 first version
  */
 'use strict';
 const fs = require('node:fs');
@@ -28,7 +29,8 @@ const RULES = [
 
 let files;
 try { files = execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { encoding: 'utf8' }).split('\n').filter(Boolean); }
-catch { files = []; }
+catch (e) { console.log('secret scan: cannot list files (is this a git checkout?), blocked'); process.exit(2); }
+if (!files.length) { console.log('secret scan: no files to scan, blocked'); process.exit(2); }
 const self = path.relative(process.cwd(), __filename);
 let hits = 0;
 for (const f of files) {

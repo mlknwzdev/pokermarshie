@@ -3,11 +3,12 @@
  * File:         test/tournament.test.js
  * Purpose:      Whole Sit & Go runs in virtual time: start timer, AI fill, chip
  *               conservation, balancing, final-table merge, places, human timeouts.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert, ./helpers.js
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.1.0 2026-12-18 PKG-001 review regressions (L2, N4)
+ *               1.0.0 2026-12-18 first version
  */
 'use strict';
 

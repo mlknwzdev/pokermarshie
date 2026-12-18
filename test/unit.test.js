@@ -2,11 +2,12 @@
  * Component:    PokerMarshie tests
  * File:         test/unit.test.js
  * Purpose:      Configuration validation, rate limiter, log redaction, fault isolation.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert
- * Change log:   1.0.0 2026-12-18 first version (PKG-002)
+ * Change log:   1.1.0 2026-12-18 L-a, L-b/L-c, N1 tests
+ *               1.0.0 2026-12-18 first version (PKG-002)
  */
 'use strict';
 
@@ -93,5 +94,27 @@ test('L-b / L-c: name checked before eviction; a failed game still leaves one op
     nine.fail(new Error('boom'));
     const open = [...lobby.tournaments.values()].filter((t) => t.f.key === 'nine' && t.state === 'registering');
     assert.equal(open.length, 1, 'a new 9-max opened');
+  } finally { lobby.stop(); }
+});
+
+test('N1: sign-ups at a full session table stay cheap and evictions are capped', () => {
+  const { Lobby } = require('../src/lobby');
+  const clock = new VirtualClock();
+  const lobby = new Lobby({ registrationMs: 60_000, levelMs: 180_000, actionMs: 20_000, maxBotOnlyGames: 0, maxRunning: 30, keepFinishedMs: 60_000 }, clock);
+  try {
+    const first = lobby.createSession('Keeper', { maxSessions: 20_000 }).user;
+    for (let i = 0; i < 19_999; i++) lobby.createSession(`P${i}`, { maxSessions: 20_000 });
+    lobby.userByToken(first.token);              // Keeper is recently used, so not evicted first
+    const t0 = process.hrtime.bigint();
+    let ok = 0, full = 0;
+    for (let i = 0; i < 200; i++) {
+      const r = lobby.createSession(`New${i}`, { maxSessions: 20_000 });
+      if (r.user) ok++; else if (r.status === 503) full++;
+    }
+    const msEach = Number(process.hrtime.bigint() - t0) / 1e6 / 200;
+    assert.ok(msEach < 2, `${msEach.toFixed(3)} ms per sign-up at the cap`);
+    assert.equal(ok, 60, 'at most 60 evictions per minute');
+    assert.equal(full, 140);
+    assert.ok(lobby.userByToken(first.token), 'recently used session kept');
   } finally { lobby.stop(); }
 });

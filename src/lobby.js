@@ -13,7 +13,8 @@
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
  * Change log:   2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events, one open
- *               game per format always (L-c), name validated before eviction (L-b) (PKG-002)
+ *               game per format always (L-c), name validated before eviction (L-b), O(1) LRU
+ *               eviction capped at 60/min (review N1) (PKG-002)
  *               1.0.2 2026-12-18 evictIdleSession (review N3); failed games pruned and shown (N4)
  *               1.0.1 2026-12-18 review fix M2: name check by index, idle sessions forgotten after 2 h
  *               1.0.0 2026-12-18 first version
@@ -27,6 +28,7 @@ const { Tournament, FORMATS } = require('./engine/tournament');
 const { BOT_NAMES } = require('./engine/bot');
 
 const NAME_RE = /^[A-Za-z0-9_\- ]{2,16}$/;
+const EVICTIONS_PER_MINUTE = 60;
 
 class Lobby extends EventEmitter {
   constructor(config, clock) {
@@ -65,22 +67,39 @@ class Lobby extends EventEmitter {
     return { user };
   }
   /** Make room for a new player: drop the longest-idle session not in a live game. */
+  /**
+   * Drop the least recently used session that is not in a live game.
+   * `sessions` is kept in use order (see userByToken), so the victim is normally the first entry:
+   * the scan skips at most the players currently in live games. Evictions are capped per minute
+   * so a sign-up flood gets "room full" instead of pushing out every real idle player.
+   */
   evictIdleSession() {
-    let victim = null;
-    for (const [tok, u] of this.sessions) {
-      if (this.activeEntryOf(u.id)) continue;
-      if (!victim || u.lastSeen < victim[1].lastSeen) victim = [tok, u];
+    const now = Date.now();
+    if (!this._evict || now - this._evict.start >= 60_000) this._evict = { start: now, n: 0 };
+    if (this._evict.n >= EVICTIONS_PER_MINUTE) return false;
+    const live = new Set();
+    for (const t of this.tournaments.values()) {
+      if (t.state !== 'registering' && t.state !== 'running') continue;
+      for (const p of t.players) if (!p.isBot && p.place == null) live.add(p.id);
     }
-    if (!victim) return false;
-    this.sessions.delete(victim[0]);
-    this.names.delete(victim[1].name.toLowerCase());
-    return true;
+    for (const [tok, u] of this.sessions) {
+      if (live.has(u.id)) continue;
+      this.sessions.delete(tok);
+      this.names.delete(u.name.toLowerCase());
+      this._evict.n++;
+      return true;
+    }
+    return false;
   }
 
   userByToken(token) {
     const u = token ? this.sessions.get(token) : null;
-    if (u) u.lastSeen = Date.now();
-    return u || null;
+    if (!u) return null;
+    u.lastSeen = Date.now();
+    // keep the map in least-recently-used order: move this session to the end
+    this.sessions.delete(token);
+    this.sessions.set(token, u);
+    return u;
   }
 
   // ---------- tournaments ----------
