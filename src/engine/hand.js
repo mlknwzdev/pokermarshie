@@ -3,18 +3,20 @@
  * File:         src/engine/hand.js   (server: /opt/pokermarshie/src/engine/hand.js)
  * Purpose:      Play one No-Limit Texas Hold'em hand: blinds/antes, betting rounds,
  *               board, uncalled-bet refunds, side pots and showdown.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Pure state machine, no timers. The table driver calls act() for the
  *               player in `toAct`, and advance() when `awaitingAdvance` is true
  *               (betting round finished: deal next street or go to showdown).
  *               Rules: heads-up button posts SB and acts first pre-flop; a short
- *               all-in raise does not reopen betting for players who already acted;
+ *               all-in raise does not reopen betting for players who already acted,
+ *               unless short raises since their last action add up to a full raise;
  *               uncalled bets are returned at the end of each betting round;
  *               odd chips go to the first winner left of the button.
  * Dependencies: ./cards.js, ./evaluator.js
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.1.0 2026-12-18 cumulative short all-in raises reopen betting (PKG-002)
+ *               1.0.0 2026-12-18 first version
  * Architecture: Owned by Table in tournament.js (one Hand per dealt hand). No I/O.
  */
 'use strict';
@@ -41,7 +43,7 @@ class Hand {
       .map((p) => ({
         seat: p.seat, id: p.id, name: p.name,
         startStack: p.stack, stack: p.stack,
-        hole: [], bet: 0, total: 0, folded: false, allIn: false, acted: false,
+        hole: [], bet: 0, total: 0, folded: false, allIn: false, acted: false, actedAt: 0,
         won: 0, shown: false, handName: null,
       }))
       .sort((a, b) => a.seat - b.seat);
@@ -150,7 +152,10 @@ class Hand {
     const othersCanRespond = this.players.some((x) => x !== p && !x.folded && !x.allIn);
     const maxTo = p.bet + p.stack;
     const minTo = Math.min(this.currentBet + this.minRaise, maxTo);
-    const canRaise = !p.acted && p.stack > toCall && othersCanRespond && maxTo > this.currentBet;
+    // betting is open to a player who has not acted, or when the bet has risen by at least a
+    // full raise since they last acted (one full raise, or several short all-ins together)
+    const reopened = !p.acted || this.currentBet - p.actedAt >= this.minRaise;
+    const canRaise = reopened && p.stack > toCall && othersCanRespond && maxTo > this.currentBet;
     return {
       canFold: true,
       canCheck: toCall === 0,
@@ -202,6 +207,7 @@ class Hand {
       throw new Error(`unknown action ${type}`);
     }
     p.acted = true;
+    p.actedAt = this.currentBet;
     this.lastAction = { seat, type: p.allIn && (type === 'raise' || type === 'call') ? 'allin' : type, amount: p.bet };
     this.toAct = null;
     this.actionSeq++;
@@ -237,7 +243,7 @@ class Hand {
   advance() {
     if (!this.awaitingAdvance) throw new Error('nothing to advance');
     this.awaitingAdvance = false;
-    for (const p of this.players) { p.bet = 0; p.acted = false; }
+    for (const p of this.players) { p.bet = 0; p.acted = false; p.actedAt = 0; }
     this.currentBet = 0;
     this.minRaise = this.bbAmount;
     this.lastAction = null;

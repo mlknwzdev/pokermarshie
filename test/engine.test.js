@@ -2,11 +2,12 @@
  * Component:    PokerMarshie tests
  * File:         test/engine.test.js
  * Purpose:      Hand evaluator and single-hand rules (blinds, raises, side pots, refunds).
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert (standard library only)
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.1.0 2026-12-18 cumulative short-raise tests (PKG-002)
+ *               1.0.0 2026-12-18 first version
  */
 'use strict';
 
@@ -164,4 +165,35 @@ test('random play keeps chips constant (1000 hands)', () => {
     assert.equal(total(h), sum, 'chips conserved');
     assert.ok(h.players.every((p) => p.stack >= 0));
   }
+});
+
+test('short all-in raises that add up to a full raise reopen betting', () => {
+  // seat0 BTN, seat1 SB, seat2 BB, seat3 UTG(short 130), seat4 (short 170)
+  const h = new Hand({ players: [P(0, 1000), P(1, 1000), P(2, 1000), P(3, 130), P(4, 175)], buttonSeat: 0, sb: 10, bb: 20 }).start();
+  // UTG is seat 3 (left of BB seat 2)
+  assert.equal(h.toAct, 3);
+  h.act(3, { type: 'call' });                  // 20
+  h.act(4, { type: 'call' });                  // 20
+  h.act(0, { type: 'raise', amount: 100 });    // full raise of 80
+  h.act(1, { type: 'fold' });
+  h.act(2, { type: 'call' });                  // BB stays in with chips behind
+  h.act(3, { type: 'allin' });                 // 130: +30, short
+  assert.equal(h.toAct, 4);
+  assert.equal(h.legalActions(4).canRaise, true, 'seat 4 acted before the full raise, so it may raise');
+  h.act(4, { type: 'allin' });                 // 175: +45 more; since button acted at 100, +75 < 80
+  assert.equal(h.toAct, 0);
+  assert.equal(h.legalActions(0).canRaise, false, '75 more than the button\'s bet is not a full raise');
+});
+
+test('cumulative short raises reaching a full raise reopen it', () => {
+  const h = new Hand({ players: [P(0, 1000), P(1, 1000), P(2, 1000), P(3, 130), P(4, 200)], buttonSeat: 0, sb: 10, bb: 20 }).start();
+  h.act(3, { type: 'call' });
+  h.act(4, { type: 'call' });
+  h.act(0, { type: 'raise', amount: 100 });
+  h.act(1, { type: 'fold' });
+  h.act(2, { type: 'call' });                  // BB stays in with chips behind
+  h.act(3, { type: 'allin' });                 // 130 (+30)
+  h.act(4, { type: 'allin' });                 // 200 (+70): 100 above the button's 100 >= 80
+  assert.equal(h.toAct, 0);
+  assert.equal(h.legalActions(0).canRaise, true);
 });

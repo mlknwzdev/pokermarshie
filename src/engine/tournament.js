@@ -4,7 +4,7 @@
  * Purpose:      Sit & Go tournaments: registration with a start timer, AI fill of empty
  *               seats, random seating, blind levels, turn timers, eliminations, table
  *               balancing, final-table merge and finishing places.
- * Version:      1.0.2
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Formats follow PokerStars Sit & Go: Heads-Up (2), 6-Max (6), 9-Max (9)
@@ -14,7 +14,9 @@
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
- * Change log:   1.0.2 2026-12-18 fault isolation at timer boundaries: an error ends that game only (review N4)
+ * Change log:   1.1.0 2026-12-18 cancel() for drain; fault isolation also on the request path (L-a) (PKG-002)
+ *               (review L3: fail() only from registering/running; a failed registering game is replaced)
+ *               1.0.2 2026-12-18 fault isolation at timer boundaries: an error ends that game only (review N4)
  *               1.0.1 2026-12-18 review fixes: bot fallback only when the action was refused (L2),
  *               deterministic tie rule for same-hand busts (L3)
  *               1.0.0 2026-12-18 first version
@@ -223,8 +225,9 @@ class Table {
     try {
       this._apply(p, action);
     } catch (e) {
-      if (!e.actionRefused) throw e;
-      return e.message;
+      if (e.actionRefused) return e.message;
+      this.t.fail(e);   // a fault after the action was accepted: end this game cleanly, never leave it hanging
+      return 'This game stopped because of an error on the server.';
     }
     p.timeouts = 0; p.sittingOut = false;
     return null;
@@ -375,6 +378,7 @@ class Tournament extends EventEmitter {
   }
 
   sitIn(playerId) {
+    if (this.state !== 'running') return 'This game is not running';
     const p = this.players.find((x) => x.id === playerId);
     if (!p) return 'Not in this tournament';
     p.sittingOut = false; p.timeouts = 0;
@@ -468,9 +472,20 @@ class Tournament extends EventEmitter {
     this.emit('update', { tournamentId: this.id });
   }
 
+  /** End the game early (server drain). Places already decided are kept. */
+  cancel(reason) {
+    if (this.state !== 'registering' && this.state !== 'running') return;
+    this.stop();
+    this.state = 'cancelled';
+    this.endReason = reason;
+    this.finishedAt = this.clock.now();
+    this.emit('cancelled', this);
+    this.emit('update', { tournamentId: this.id });
+  }
+
   /** An unexpected error inside this game: stop it, keep the rest of the server running. */
   fail(err) {
-    if (this.state === 'failed') return;
+    if (this.state !== 'registering' && this.state !== 'running') return;   // already ended: keep its outcome
     this.stop();
     this.state = 'failed';
     this.endReason = 'This game stopped because of an error on the server. We are sorry for the interruption.';

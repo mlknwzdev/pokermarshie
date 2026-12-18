@@ -1,6 +1,6 @@
 # Features record
 
-<!-- Component: PokerMarshie · File: docs/FEATURES.md · Version: 1.0.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
+<!-- Component: PokerMarshie · File: docs/FEATURES.md · Version: 1.1.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
 
 | Feature | Version | Status | Switch |
 |---|---|---|---|
@@ -11,4 +11,8 @@
 | Deal early when full | 1.0.0 | Built, off by default | `START_WHEN_FULL` |
 | AI players, 5 styles | 1.0.0 | Built | always on |
 | Web lobby and tables (desktop + mobile) | 1.0.0 | Built, checked in Chrome | always on |
+| Abuse limits (streams, sessions, requests) | 1.1.0 | Built, tested | settings in README |
+| Drain mode for restarts | 1.1.0 | Built, tested, off by default | `DRAIN_ON_SHUTDOWN` (PM decision) |
+| Fault isolation per game | 1.1.0 | Built, tested | always on |
 | Persistence, accounts, wallets | not started | needs design package | |
+| LLM agent players (Claude Haiku / Sonnet) | proposed | waiting for PM decision (API spend) | |

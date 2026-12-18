@@ -2,11 +2,13 @@
  * Component:    PokerMarshie tests
  * File:         test/server.test.js
  * Purpose:      Regression tests for review findings H1, M1, M2, L1 against the real server process.
- * Version:      1.0.0
+ * Version:      1.0.2
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert, node:child_process, node:http
- * Change log:   1.0.0 2026-12-18 first version (PKG-001 fix round)
+ * Change log:   1.0.2 2026-12-18 N1-N3 tests (PKG-001 round 2)
+ *               1.0.1 2026-12-18 H1 expectations for the in-memory static server (PKG-002)
+ *               1.0.0 2026-12-18 first version (PKG-001 fix round)
  */
 'use strict';
 
@@ -45,8 +47,8 @@ const json = (body, extra = {}) => ({ method: 'POST', headers: { 'Content-Type':
 test('H1: malformed paths do not crash the server', async () => {
   const { child, base } = await startServer({});
   try {
-    assert.equal((await req(base, '/%FF')).status, 400);
-    assert.equal((await req(base, '/%E0%A4%A')).status, 400);
+    // since PKG-002 static files are served from memory without decoding: unknown paths get the app page or 404
+    for (const p of ['/%FF', '/%E0%A4%A']) assert.ok((await req(base, p)).status < 500, p);
     assert.equal((await req(base, '/a%00.js')).status, 404);
     assert.equal((await req(base, '/healthz')).status, 200, 'still alive');
     assert.equal(child.exitCode, null);
