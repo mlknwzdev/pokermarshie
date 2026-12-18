@@ -4,7 +4,7 @@
  * Purpose:      Sit & Go tournaments: registration with a start timer, AI fill of empty
  *               seats, random seating, blind levels, turn timers, eliminations, table
  *               balancing, final-table merge and finishing places.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Formats follow PokerStars Sit & Go: Heads-Up (2), 6-Max (6), 9-Max (9)
@@ -13,8 +13,10 @@
  *               All timing goes through an injected clock so tests can run whole
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
- * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js
- * Change log:   1.0.0 2026-12-18 first version
+ * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
+ * Change log:   1.0.1 2026-12-18 review fixes: bot fallback only when the action was refused (L2),
+ *               deterministic tie rule for same-hand busts (L3)
+ *               1.0.0 2026-12-18 first version
  * Architecture: Created and owned by lobby.js; drives Hand (hand.js) and bot.js;
  *               emits 'update' events that server.js pushes to browsers.
  */
@@ -159,7 +161,12 @@ class Table {
   _apply(p, action) {
     const h = this.hand;
     const before = h.currentBet;
-    h.act(p.seat, action);
+    try {
+      h.act(p.seat, action);
+    } catch (e) {
+      e.actionRefused = true;   // the engine refused; nothing changed
+      throw e;
+    }
     if (h.currentBet > before) this.raisesThisStreet++;
     this._afterChange();
   }
@@ -183,7 +190,12 @@ class Table {
     } catch (e) {
       action = { type: legal.canCheck ? 'check' : 'fold' };
     }
-    try { this._apply(p, action); } catch (e) { this._apply(p, { type: legal.canCheck ? 'check' : 'fold' }); }
+    try {
+      this._apply(p, action);
+    } catch (e) {
+      if (!e.actionRefused) throw e;           // a real fault: let the caller see it
+      this._apply(p, { type: legal.canCheck ? 'check' : 'fold' });
+    }
   }
 
   _timeout(p) {
@@ -204,6 +216,7 @@ class Table {
     try {
       this._apply(p, action);
     } catch (e) {
+      if (!e.actionRefused) throw e;
       return e.message;
     }
     p.timeouts = 0; p.sittingOut = false;
@@ -361,10 +374,14 @@ class Tournament extends EventEmitter {
   }
 
   _onHandEnd(table, hand) {
-    // eliminations: bigger stack at the start of the hand finishes higher
+    // eliminations: bigger stack at the start of the hand finishes higher; on equal stacks,
+    // the player closer to the button's left (the earlier position in the hand) finishes lower
+    const order = [];
+    let q = hand.nextSeat(hand.buttonSeat);
+    for (let k = 0; k < hand.players.length; k++) { order.push(q.seat); q = hand.nextSeat(q.seat); }
     const busted = table.players.filter((p) => p.stack === 0)
-      .map((p) => ({ p, start: hand.bySeat.get(p.seat)?.startStack ?? 0 }))
-      .sort((a, b) => a.start - b.start);
+      .map((p) => ({ p, start: hand.bySeat.get(p.seat)?.startStack ?? 0, pos: order.indexOf(p.seat) }))
+      .sort((a, b) => a.start - b.start || a.pos - b.pos);
     for (const { p } of busted) {
       p.place = this.remaining.length;
       table.unseat(p);

@@ -29,7 +29,7 @@
 - Minimum raise = size of the last full raise. A short all-in raise does not reopen betting for players who have already acted.
 - Uncalled bets are returned at the end of each betting round. Side pots are built from each player's total contribution; odd chips go to the first winner left of the button.
 - Moving button. Random seating at the start; random seat and a new button draw at the final table.
-- Busting on the same hand: the player who started the hand with more chips finishes higher.
+- Busting on the same hand: the player who started the hand with more chips finishes higher; with equal stacks, the player earlier in the hand's order (closer to the button's left) finishes lower.
 - 18 players: after each hand, a table with 2+ more players than the other moves a non-button player to it. When everyone fits on one table, both tables wait for their hands to finish and merge.
 - Human turn timer (20 s). Two timeouts in a row = sitting out (auto check/fold quickly) until the player presses "I'm back".
 

@@ -4,7 +4,7 @@
  * Purpose:      Keeps one open Sit & Go per format registering at all times, tracks
  *               players' sessions, enforces one active tournament per player and
  *               prunes finished tournaments.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  When a Sit & Go starts, a fresh one of the same format opens. If its
@@ -12,7 +12,8 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.0.1 2026-12-18 review fix M2: name check by index, idle sessions forgotten after 2 h
+ *               1.0.0 2026-12-18 first version
  * Architecture: Single instance created by server.js; holds all game state in memory.
  */
 'use strict';
@@ -31,6 +32,7 @@ class Lobby extends EventEmitter {
     this.clock = clock;
     this.tournaments = new Map();
     this.sessions = new Map();   // token -> user
+    this.names = new Set();      // lower-case names in use
     this.counters = {};
     for (const key of Object.keys(FORMATS)) this.counters[key] = 0;
     for (const key of Object.keys(FORMATS)) this._open(key);
@@ -44,10 +46,11 @@ class Lobby extends EventEmitter {
     if (!NAME_RE.test(name)) return { error: 'Name must be 2-16 letters, digits, spaces, - or _' };
     const lower = name.toLowerCase();
     if (BOT_NAMES.some((b) => b.toLowerCase() === lower) || lower.startsWith('bot')) return { error: 'That name is reserved for AI players' };
-    for (const u of this.sessions.values()) if (u.name.toLowerCase() === lower) return { error: 'That name is taken' };
+    if (this.names.has(lower)) return { error: 'That name is taken' };
     const token = randomBytes(24).toString('hex');
     const user = { id: `u-${randomUUID().slice(0, 12)}`, name, token, createdAt: Date.now(), lastSeen: Date.now() };
     this.sessions.set(token, user);
+    this.names.add(lower);
     return { user };
   }
   userByToken(token) {
@@ -129,9 +132,11 @@ class Lobby extends EventEmitter {
     for (const [id, t] of this.tournaments) {
       if (t.state === 'finished' && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
     }
-    // forget idle sessions after 24h that are not in a live tournament
-    const cutoff = Date.now() - 24 * 3600_000;
-    for (const [tok, u] of this.sessions) if (u.lastSeen < cutoff && !this.activeEntryOf(u.id)) this.sessions.delete(tok);
+    // forget sessions idle for 2 h that are not in a live tournament
+    const cutoff = Date.now() - 2 * 3600_000;
+    for (const [tok, u] of this.sessions) {
+      if (u.lastSeen < cutoff && !this.activeEntryOf(u.id)) { this.sessions.delete(tok); this.names.delete(u.name.toLowerCase()); }
+    }
   }
 
   stop() {

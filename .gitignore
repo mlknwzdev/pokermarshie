@@ -1,3 +1,5 @@
+# Component: PokerMarshie · File: .gitignore · Purpose: files git must never track · Version: 1.0.1 · 2026-12-18 · Claude (architect)
+# Change log: 1.0.1 header added (review L4); 1.0.0 first version
 node_modules/
 .env
 *.log
