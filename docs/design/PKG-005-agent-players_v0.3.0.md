@@ -1,13 +1,15 @@
-# PKG-005 design: AI agent players backed by Claude models (v0.2.0, design only)
+# PKG-005 design: AI agent players backed by Claude models (v0.3.0, design only)
 
 <!--
   Component:    PokerMarshie docs
-  File:         docs/design/PKG-005-agent-players_v0.2.0.md
+  File:         docs/design/PKG-005-agent-players_v0.3.0.md
   Purpose:      Design, spend controls and threat model for AI seats played by Claude models
-  Version:      0.2.0
+  Version:      0.3.0
   Last updated: 2026-12-18
   Author:       Claude (architect)
-  Change log:   0.2.0 2026-12-18 design review round 1 (FAIL: 2 high, 9 medium): budget in money with
+  Change log:   0.3.0 2026-12-18 design review round 2 (FAIL: 3 medium): crash-safe ledger (N1), per-client
+                rule defined (N2), autopilot epoch in the stale check (N3), lows N4-N10
+                0.2.0 2026-12-18 design review round 1 (FAIL: 2 high, 9 medium): budget in money with
                 reservations and a persisted ledger (H1, H2), settle-once inside the game guard (M1),
                 dedicated agent view with no names (M2), presence rule and per-client caps (M3),
                 worked cost examples (M4), runtime stop file (M5), separate autopilot switch (M6),
@@ -55,13 +57,15 @@ Table, AI seat to act
 - the answer arrives before the deadline: it is applied through `settleOnce`, and the timer is cancelled;
 - the deadline fires: the built-in strategy acts through the same `settleOnce`.
 
-`settleOnce` runs inside `t._guard`, so a fault ends the game (`fail()`) rather than stalling the table. An answer that arrives after settlement is dropped, though its cost is still recorded (section 6).
+`settleOnce` runs inside `t._guard`, so a fault ends the game (`fail()`) rather than stalling the table. An answer that arrives after settlement is dropped, though its cost is still recorded (section 6). Whenever the fallback wins, settle-once also destroys the in-flight request at once, so it frees its slot (N6).
 
 **Stale check (L1).** An answer is applied only if all of these still hold:
 ```
 table.hand === capturedHand && hand.actionSeq === capturedSeq && hand.toAct === seat
   && !hand.awaitingAdvance && tournament.state === 'running' && table.seats[seat].id === capturedPlayerId
+  && seatState.autopilotEpoch === capturedEpoch
 ```
+`autopilotEpoch` is a per-seat counter that goes up on every autopilot change (on, off, or ended because the owner is gone or the cap was hit) (N3). On any change during a pending call, settle-once cancels that call, and the rest of the turn runs on the human turn timer, started fresh from the moment of the change.
 Moves and merges in the 18-player format can't happen during a call, because they only run between hands.
 
 **Timing (L2, L3).**
@@ -105,12 +109,12 @@ Moves and merges in the 18-player format can't happen during a call, because the
 |---|---|
 | 429, 529 | fallback acts; the circuit breaker opens, respecting `retry-after` |
 | 500, 504, timeouts, connection resets | fallback acts; counted by the breaker |
-| 400 | fallback acts and the request-id is logged; agents stay on (one bad state must not switch everything off) |
+| 400 | fallback acts and the request-id is logged; counted by the breaker (N5); agents stay on (one bad state must not switch everything off) |
 | 401, 402, 403, 404 | configuration problem (key, billing, permission, model retired): agents switch off until restart, and an error is logged |
 | 409, 413 | treated as invalid, fallback acts |
 
 - **Circuit breaker.** It opens after 5 failures within the last 20 calls, not only 5 consecutive ones (H1), and stays open for 60 s or `retry-after`, whichever is longer.
-- **The key.** It is read from a secret file (`/run/secrets/anthropic_api_key`) by the agent module only. It never enters the `config` object, the logs, `/healthz` or errors. Log redaction also covers keys named like `api_key` and values that look like `sk-ant-…`. A test runs with a sentinel key and checks every log line, `/healthz` and error output for it. Test fixtures don't look like real keys, so the secret scan stays clean.
+- **The key.** It is read from a secret file (`/run/secrets/anthropic_api_key`) by the agent module only. It never enters the `config` object, the logs, `/healthz` or errors. Log redaction also covers keys named like `api_key` and values that look like `sk-ant-…`. The value pattern is also applied to error messages and stacks (N9). A test runs with a sentinel key and checks every log line, `/healthz` and error output for it. Test fixtures don't look like real keys, so the secret scan stays clean.
 
 ## 6. Money: budget, reservations, ledger (H1, H2, M4, L8)
 
@@ -121,11 +125,20 @@ Moves and merges in the 18-player format can't happen during a call, because the
 | Claude Haiku 5.5 (`claude-haiku-5-5`) | 0.10 | 0.50 |
 | Claude Sonnet 5.5 (`claude-sonnet-5-5`) | 2.00 | 10.00 |
 
-**Reserve before every call.** Before a call, the worst case is reserved: estimated input tokens plus `max_tokens` (300), at the model's price. After the answer, the real `usage` replaces the reservation. If there is no usage (timeout, reset, an answer after settlement, an error), **the reservation stays charged**. So the ledger can only over-count, never under-count. A call is refused when its reservation would go over a limit.
+**Reserve before every call.** Before a call, the worst case is reserved: the UTF-8 byte length of the request body, as an upper bound on input tokens (N4), plus `max_tokens` (300), at the model's price. After the answer, the real `usage` replaces the reservation. If there is no usage (timeout, reset, an answer after settlement, an error), **the reservation stays charged**. So the ledger can only over-count, never under-count. A call is refused when its reservation would go over a limit.
 
-**Persisted ledger.** Every reservation and settlement is appended to `/var/lib/pokermarshie/spend-YYYY-MM-DD.log` (UTC day) on a small writable Docker volume, `pokermarshie_state`. The line is written before the request is sent. At start-up today's file is summed, so restarts and crash loops never reset the budget. The file holds no prompts, cards or names: only time, game id, model, reserved and actual micro-dollars. Files older than 35 days are deleted.
+**Persisted ledger (N1).** Reservations and settlements are appended to `/var/lib/pokermarshie/spend-YYYY-MM-DD.log` on a small writable Docker volume, `pokermarshie_state`. The ledger is crash-safe:
+- Each line is one JSON object written with `fs.appendFileSync`. The request is sent only after that call returns.
+- If the append fails (disk full, volume missing), no call is made: the decision falls back, and agents pause ("Claude paused") until a write succeeds. The ledger fails closed.
+- Every reservation has an id. Its settlement is written to the **same day's file as the reservation**, even after midnight UTC.
+- At start-up, today's file is summed. A malformed or truncated line (for example a crash mid-write) counts as one maximum reservation, and the sum never throws.
+- If the ledger can't be used at start-up, the poker service still starts, with agents paused ("Claude paused"). Agents never pause silently: the reason shows on `/healthz` and in the log.
 
-**Hard ceiling outside the service (A5).** The PM sets a monthly spend limit on a dedicated key and workspace in the Anthropic Console. That limit holds even if this service's ledger were lost.
+Restarts and crash loops therefore never reset the budget. The file holds no prompts, cards or names: only time, game id, model, reserved and actual micro-dollars. Files older than 35 days are deleted by the service at start-up and daily.
+
+**Volume (N10).** `pokermarshie_state` is a named volume in `docker-compose.yml`, owned by the container user (uid 1000, `node`), mounted read-write at `/var/lib/pokermarshie`, while the rest of the container stays read-only. There is a single writer: one container (the fixed `container_name`, plus the start-up check below). Backups of the volume are optional; the Console limit is the backstop.
+
+**Hard ceiling outside the service (A5, N5).** The PM sets a monthly spend limit on a dedicated key and workspace in the Anthropic Console. That limit holds even if this service's ledger were lost. Recommendation: daily budget × 31 ≤ the monthly limit (for example $20/day with $620/month), or accept the monthly limit as the backstop that ends spending early in the month. The live smoke test records which status the Console limit returns. Repeated 400s count toward the breaker, so they can't flood the log.
 
 **Worked examples.** Measured from the bot simulations: about 1,200 input tokens and about 60 output tokens per call.
 - Cost per call: Haiku about $0.00015 (reserve $0.00027); Sonnet about $0.0030 (reserve $0.0054).
@@ -160,9 +173,10 @@ At $20 a day that is about 4 Pro 9-max games, or about 85 Standard 9-max games. 
 
 Model calls are made only while a game has at least one present human. Otherwise every AI seat uses the built-in strategy, so a guest who registers and closes the tab spends nothing.
 
-**Per-client limits** (keyed as today: IPv4 address, or IPv6 /64):
-- one active Pro registration per client;
-- at most one game per client in which agents are spending at the same time.
+**Per-client limits (N2)** (keyed as today: IPv4 address, or IPv6 /64):
+- At most `PRO_REGISTRATIONS_PER_CLIENT` active Pro registrations per client (default 3, PM-only). This allows friends or colleagues on one network, but not one person filling every Pro seat.
+- When the limit is reached, registration is **refused with a reason** ("Too many Pro seats from your network right now"), never silently downgraded.
+- A game is not charged to any client. Spend is capped per game and per day (section 6), so per-client limits only control who can join Pro games. No game silently switches to the built-in strategy because of another game.
 
 **Labels follow the live state (L6).** AI seats show their current decision maker: "AI (Claude Sonnet)", or "AI (built-in), Claude paused" during a breaker pause, a stop, or a per-game or daily budget limit. The lobby shows Pro as unavailable once the daily budget is spent.
 
@@ -175,6 +189,7 @@ Model calls are made only while a game has at least one present human. Otherwise
 - **Presence (M9).** Autopilot ends by itself when its owner's update stream has been gone for 60 s. The seat then goes back to the normal turn timer, so the usual timeout leads to sitting out. An autopilot seat therefore never keeps a game "human present".
 - **Limits.** Each player gets `AUTOPILOT_DECISIONS_PER_DAY` (default 300) and each client 600. When either runs out, autopilot switches off and the seat goes back to normal timers. It does **not** keep playing on the built-in strategy.
 - **Sitting out (L3).** A seat that is sitting out cannot turn autopilot on; the player first presses "I'm back".
+- **During a pause (N7).** An autopilot seat calls the model only while its owner's update stream is live. During a breaker pause, the stop file, or a budget limit, the autopilot seat plays on the built-in strategy, and its label says "AI (built-in), Claude paused". Other AI seats still need a present human, as in section 7.
 
 ## 9. Switch behaviour, emergency stop, rollout (M5, M6, L10)
 
@@ -222,4 +237,5 @@ Model calls are made only while a game has at least one present human. Otherwise
 | A4 | Billing account and key | A dedicated key in its own workspace on the PM's Anthropic account |
 | A5 | Hard monthly limit on that workspace in the Console | Yes, for example $300 per month |
 | A6 | Turning `AI_AUTOPILOT` on | One week after A3, based on the spend metrics |
-| A7 | Price table updates | The PM updates it when Anthropic changes prices |
+| A7 | Price table updates; confirm today's prices | The PM updates it when Anthropic changes prices |
+| A8 | Blind level length for agent games (Pro decisions take longer, so fewer hands are played per level) (N8) | Measure in the smoke test; consider 5-minute levels for Pro |
