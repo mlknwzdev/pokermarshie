@@ -13,7 +13,7 @@
  *               Seated players get their own view (their hole cards). Streams are capped
  *               per client IP and in total. Slow clients whose socket buffer fills are dropped.
  * Dependencies: ./util.js
- * Change log:   1.1.0 2026-12-18 presence: which signed-in players have a live stream, or had one in the last
+ * Change log:   1.1.0 2026-12-18 (review fixes: presence per game; old entries pruned) presence: which signed-in players have a live stream, or had one in the last
  *               60 s (used only by AI agent seats, PKG-005a)
  *               1.0.1 2026-12-18 review fixes: an urgent update re-arms a slower pending flush (L1);
  *               tournament-level events refresh the spectator cache of all its tables (L2);
@@ -61,7 +61,8 @@ class SseHub {
     res.write('retry: 2000\n\n');
     const c = { res, ip, token, userId, tournamentId, tableId, dirty: {}, timer: null, dead: false };
     this.clients.add(c);
-    if (userId) this.liveUsers.set(userId, (this.liveUsers.get(userId) || 0) + 1);
+    const pkey = userId && tournamentId ? `${userId}|${tournamentId}` : null;   // presence is per game
+    if (pkey) this.liveUsers.set(pkey, (this.liveUsers.get(pkey) || 0) + 1);
     this.perIp.set(ip, (this.perIp.get(ip) || 0) + 1);
     this._mark(c, { lobby: true, tournament: true, table: true }, 0);
     const ping = setInterval(() => this._write(c, ': ping\n\n'), 20_000);
@@ -71,9 +72,9 @@ class SseHub {
       clearInterval(ping);
       if (c.timer) clearTimeout(c.timer);
       this.clients.delete(c);
-      if (userId) {
-        const k = (this.liveUsers.get(userId) || 1) - 1;
-        if (k <= 0) { this.liveUsers.delete(userId); this.lastSeen.set(userId, Date.now()); } else this.liveUsers.set(userId, k);
+      if (pkey) {
+        const k = (this.liveUsers.get(pkey) || 1) - 1;
+        if (k <= 0) { this.liveUsers.delete(pkey); this.lastSeen.set(pkey, Date.now()); } else this.liveUsers.set(pkey, k);
       }
       const n = (this.perIp.get(ip) || 1) - 1;
       if (n <= 0) this.perIp.delete(ip); else this.perIp.set(ip, n);
@@ -97,19 +98,22 @@ class SseHub {
 
   /** Forget versions and cached views of tournaments the lobby no longer holds. */
   _prune() {
+    const cut = Date.now() - 60_000;
+    for (const [k, t] of this.lastSeen) if (t < cut) this.lastSeen.delete(k);
     for (const id of this.version.tournament.keys()) if (!this.lobby.get(id)) this.version.tournament.delete(id);
     for (const id of [...this.version.table.keys(), ...this.cache.spectator.keys()]) {
       if (!this.lobby.get(id.split('-t')[0])) { this.version.table.delete(id); this.cache.spectator.delete(id); }
     }
   }
 
-  /** A player is present when a stream of theirs is open, or closed less than 60 s ago. */
-  isPresent(userId) {
-    if (this.liveUsers.has(userId)) return true;
-    const t = this.lastSeen.get(userId);
+  /** A player is present in a game when they have that game open, or closed it less than 60 s ago. */
+  isPresent(userId, tournamentId) {
+    const pkey = `${userId}|${tournamentId}`;
+    if (this.liveUsers.has(pkey)) return true;
+    const t = this.lastSeen.get(pkey);
     if (t === undefined) return false;
     if (Date.now() - t < 60_000) return true;
-    this.lastSeen.delete(userId);
+    this.lastSeen.delete(pkey);
     return false;
   }
 

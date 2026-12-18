@@ -15,7 +15,7 @@
  *                 (at most DRAIN_MAX_SECONDS), then stop.
  *               Settings: see src/config.js.
  * Dependencies: node:http, node:path, node:perf_hooks, ./config.js, ./log.js, ./lobby.js, ./http/*
- * Change log:   2.1.0 2026-12-18 AI agent seats behind AI_AGENT_MODE (default off): start-up checks, key from a
+ * Change log:   2.1.0 2026-12-18 (review fixes: presence per game) AI agent seats behind AI_AGENT_MODE (default off): start-up checks, key from a
  *               secret file, spend ledger, router, presence; /healthz agent fields only when on (PKG-005a)
  *               2.0.0 2026-12-18 bounded shutdown: connections closed after a 3 s grace (review M1);
  *               failed games logged at error level with the error (L4); includes the PKG-001 review fixes (H1 handler guard); split into modules, limits, structured logs, drain mode (PKG-002)
@@ -86,7 +86,7 @@ function createApp(config, log, { clock, agentKey, agentTransport } = {}) {
   const agents = config.aiAgentMode === 'on' ? createAgents(config, log, { agentKey, agentTransport }) : null;
   let hub = null;
   const lobby = agents
-    ? new Lobby(config, realClock, { agents, presence: (id) => (hub ? hub.isPresent(id) : false) })
+    ? new Lobby(config, realClock, { agents, presence: (id, tid) => (hub ? hub.isPresent(id, tid) : false) })
     : new Lobby(config, realClock);
   hub = new SseHub({ lobby, log, maxPerIp: config.maxStreamsPerIp, maxTotal: config.maxStreamsTotal });
   const routes = createRoutes({ lobby, hub, config, log });

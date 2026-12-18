@@ -12,7 +12,7 @@
 -->
 
 Mode: code only. Base: main 8c4ce97. Money review: **required** (API spend).
-Design: docs/design/PKG-005-agent-players_v0.3.0.md (sections 2–7, 9–11; autopilot excluded).
+Design: docs/design/PKG-005-agent-players_v0.3.1.md (sections 2–7, 9–11; autopilot excluded).
 Carried design-review notes: P1 probe write clears a ledger pause; P3 reserve figures; P4 exclusive lock file on the state volume.
 
 ## Scope

@@ -6,5 +6,6 @@ test
 docs
 deploy
 scripts
+!scripts/agent-smoke.js
 *.md
 secrets

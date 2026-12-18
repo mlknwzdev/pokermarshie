@@ -182,7 +182,7 @@ function renderLobby() {
         const mine = t.you && t.you.registered;
         return `<article class="format${mine ? ' is-mine' : ''}">
           <h2>${esc(t.formatLabel)}${t.aiLevel ? (t.aiLevel === 'pro' ? ' Pro' : ' Standard') : ''}</h2>
-          ${t.aiLabel ? `<p class="note">${esc(t.aiLabel.replace(/^AI/, 'AI players'))}</p>` : ''}
+          ${t.aiLabel ? `<p class="note">${t.aiAvailable === false ? 'Claude is paused for today: AI players use the built-in strategy' : esc(t.aiLabel.replace(/^AI/, 'AI players'))}</p>` : ''}
           <div class="mini">${miniSvg(t)}</div>
           <div class="countdown num" data-deadline="${t.startsAt}">${clockText(t.startsAt - now())}<small>until the deal</small></div>
           <dl>

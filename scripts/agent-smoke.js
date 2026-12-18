@@ -2,18 +2,21 @@
  * Component:    PokerMarshie tooling
  * File:         scripts/agent-smoke.js   (server: /opt/pokermarshie/scripts/agent-smoke.js)
  * Purpose:      Live smoke test of the Claude API path: one real decision per model.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Run by the PM on the VM, inside the container, after the key secret is in place:
- *               docker compose exec pokermarshie node scripts/agent-smoke.js
+ *               docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml run --rm \
+ *                 pokermarshie node scripts/agent-smoke.js
+ *               (the script is copied into the image; its spend, under one cent, is not in the ledger)
  *               Reads the key from AGENT_KEY_FILE (default /run/secrets/anthropic_api_key), deals one
  *               hand, asks Claude Haiku 5.5 and Claude Sonnet 5.5 for an action through the same client
  *               and prompt as the game, and prints status, latency, tokens, cost and the parsed answer.
  *               Never prints the key. Costs well under one US cent. Records the result so the PM can
  *               confirm prices (A7), timeouts and level length (A8).
  * Dependencies: ../src/agents/*, ../src/engine/hand.js, ../src/config.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-005a)
+ * Change log:   1.0.1 2026-12-18 run command via compose run (script now in the image)
+ *               1.0.0 2026-12-18 first version (PKG-005a)
  * Architecture: Tool outside the request path; uses the production client unchanged.
  */
 'use strict';

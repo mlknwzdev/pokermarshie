@@ -12,7 +12,9 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   2.1.0 2026-12-18 AI levels (PKG-005a): Standard and Pro game per format when agents are on,
+ * Change log:   2.1.0 2026-12-18 (review fix M1: the Pro cap is enforced when a Pro game gets its first human,
+ *               counting Pro games with a human still in them; Pro refused when the day's budget is spent)
+ *               AI levels (PKG-005a): Standard and Pro game per format when agents are on,
  *               running-Pro cap, Pro registrations per client, reopen on finished; unchanged when off
  *               2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events, one open
  *               game per format always (L-c), name validated before eviction (L-b), O(1) LRU
@@ -112,11 +114,18 @@ class Lobby extends EventEmitter {
   }
 
   // ---------- tournaments ----------
-  _proRunning() { return this.running().filter((t) => t.aiLevel === 'pro').length; }
+  /** Pro games that can spend: registering or running with a human still in them. */
+  _proWithHumans(except) {
+    let n = 0;
+    for (const t of this.tournaments.values()) {
+      if (t === except || t.aiLevel !== 'pro' || (t.state !== 'registering' && t.state !== 'running')) continue;
+      if (t.players.some((p) => !p.isBot && p.place == null)) n++;
+    }
+    return n;
+  }
 
   _open(format, level = null) {
     if (this.draining) return null;
-    if (level === 'pro' && this._proRunning() >= this.config.maxProRunning) return null;   // reopened later by _ensureOpen
     const f = FORMATS[format];
     const ck = level ? `${format}:${level}` : format;
     const n = ++this.counters[ck];
@@ -207,6 +216,11 @@ class Lobby extends EventEmitter {
   register(user, tournamentId, { clientKey = null } = {}) {
     const t = this.tournaments.get(tournamentId);
     if (!t) return 'Tournament not found';
+    if (t.aiLevel === 'pro' && t.state === 'registering') {
+      if (this.agents.dailyBudgetSpent('sonnet')) return 'Pro games are paused for today. Try a Standard game.';
+      const hasHuman = t.players.some((p) => !p.isBot);
+      if (!hasHuman && this._proWithHumans(t) >= this.config.maxProRunning) return 'All Pro tables are busy right now. Try again shortly or join a Standard game.';
+    }
     if (t.aiLevel === 'pro' && clientKey) {
       let mine = 0;
       for (const x of this.tournaments.values()) {

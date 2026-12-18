@@ -6,7 +6,7 @@
 # Author:       Claude (architect)
 # Description:  Node.js standard library only: no npm install step, no third-party packages.
 #               Runs as the unprivileged `node` user on a read-only root filesystem (see compose).
-# Change log:   1.1.0 2026-12-18 state directory for the AI spend ledger, owned by node (PKG-005a)
+# Change log:   1.1.0 2026-12-18 (review fix: agent smoke test included in the image) state directory for the AI spend ledger, owned by node (PKG-005a)
 #               1.0.0 2026-12-18 first version
 FROM node:22-alpine
 
@@ -15,6 +15,7 @@ WORKDIR /app
 COPY --chown=root:root src ./src
 COPY --chown=root:root public ./public
 COPY --chown=root:root package.json ./
+COPY --chown=root:root scripts/agent-smoke.js ./scripts/agent-smoke.js
 
 # the only writable path (a named volume in compose); the root filesystem stays read-only
 RUN mkdir -p /var/lib/pokermarshie && chown node:node /var/lib/pokermarshie

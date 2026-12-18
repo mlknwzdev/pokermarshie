@@ -14,7 +14,8 @@
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
- * Change log:   1.2.0 2026-12-18 AI agent seats (PKG-005a): model decisions with settle-once inside the game
+ * Change log:   1.2.0 2026-12-18 (review fixes: in-flight call cancelled on close; labels include presence;
+ *               applied answers counted; presence per tournament) AI agent seats (PKG-005a): model decisions with settle-once inside the game
  *               guard, stale check, think-time masking, presence gate, live labels; unused when off
  *               1.1.0 2026-12-18 cancel() for drain; fault isolation also on the request path (L-a) (PKG-002)
  *               (review L3: fail() only from registering/running; a failed registering game is replaced)
@@ -170,12 +171,13 @@ class Table {
     if (!t.agentTier || !t.humanPresent()) return false;
     const call = t.agents.begin({ gameId: t.id, tier: t.agentTier, hand: h, seat: p.seat, info: t.agentInfo() });
     if (!call) return false;
+    this._pendingCall = call;
     const ctx = { hand: h, seq: h.actionSeq, seat: p.seat, pid: p.id };
     const [a, b] = t.opts.botThinkMs;
     const think = a + randomInt(Math.max(1, b - a));
     const startedAt = this.clock.now();
     let settled = false;
-    const settle = (fn) => { if (settled) return; settled = true; fn(); };
+    const settle = (fn) => { if (settled) return; settled = true; if (this._pendingCall === call) this._pendingCall = null; fn(); };
     // fallback a little before the request deadline, at a random point (no fixed timing tell)
     const fallbackAt = Math.max(think, t.agentTimeoutMs - 500 - randomInt(500));
     this._later(fallbackAt, () => settle(() => { call.cancel(); t.agents.stats.fallbacks++; this._botAct(p); }));
@@ -184,7 +186,7 @@ class Table {
       if (!this._agentFresh(ctx)) { settled = true; return; }
       const act = () => {
         if (!this._agentFresh(ctx)) return;
-        if (res.answer) this._applyAgent(p, res.answer);
+        if (res.answer) { t.agents.stats.applied = (t.agents.stats.applied || 0) + 1; this._applyAgent(p, res.answer); }
         else { t.agents.stats.fallbacks++; this._botAct(p); }
       };
       const wait = think - (this.clock.now() - startedAt);
@@ -305,7 +307,11 @@ class Table {
     this.t._onHandEnd(this, h);
   }
 
-  close() { this._clearTimer(); this.phase = 'closed'; this.hand = null; }
+  close() {
+    this._clearTimer();
+    if (this._pendingCall) { this._pendingCall.cancel(); this._pendingCall = null; }   // free the slot now (its cost stays charged)
+    this.phase = 'closed'; this.hand = null;
+  }
 
   /** What a given viewer may see. Hole cards: own always, others only when shown at showdown. */
   view(viewerId) {
@@ -325,7 +331,7 @@ class Table {
         isButton: i === (h ? h.buttonSeat : this.buttonSeat),
         isSB: !!h && i === h.sbSeat, isBB: !!h && i === h.bbSeat,
         lastAction: h && h.lastAction && h.lastAction.seat === i ? h.lastAction.type : null,
-        ...(p.isBot && this.t.agentTier && this.t.agents ? { aiLabel: this.t.agents.labelFor(this.t.agentTier, this.t.id) } : {}),
+        ...(p.isBot && this.t.agentTier && this.t.agents ? { aiLabel: this.t.agents.labelFor(this.t.agentTier, this.t.id, this.t.humanPresent()) } : {}),
       };
     });
     const mine = this.players.find((p) => p.id === viewerId);
@@ -371,7 +377,7 @@ class Tournament extends EventEmitter {
 
   /** A human is present: still in, not sitting out, and their browser is connected (design 7). */
   humanPresent() {
-    return this.players.some((p) => !p.isBot && p.place == null && !p.sittingOut && this.presence(p.id));
+    return this.players.some((p) => !p.isBot && p.place == null && !p.sittingOut && this.presence(p.id, this.id));
   }
 
   agentInfo() {
@@ -596,7 +602,11 @@ class Tournament extends EventEmitter {
       leaderboard: this.remaining.slice().sort((a, b) => b.stack - a.stack).map((p) => ({ name: p.name, stack: p.stack, isBot: p.isBot, isYou: p.id === viewerId, tableNo: this.tables.find((t) => t.id === p.tableId)?.no })),
       you: me ? { registered: true, place: me.place, stack: me.stack, tableId: me.place == null ? me.tableId || null : null, sittingOut: !!me.sittingOut } : null,
       finishedAt: this.finishedAt, endReason: this.endReason || null,
-      ...(this.agents ? { aiLevel: this.agentTier === 'sonnet' ? 'pro' : 'standard', aiLabel: this.agents.labelFor(this.agentTier, this.id) } : {}),
+      ...(this.agents ? {
+        aiLevel: this.agentTier === 'sonnet' ? 'pro' : 'standard',
+        aiLabel: this.agents.labelFor(this.agentTier, this.id, this.state !== 'running' || this.humanPresent()),
+        aiAvailable: !this.agents.dailyBudgetSpent(this.agentTier),
+      } : {}),
     };
   }
 }

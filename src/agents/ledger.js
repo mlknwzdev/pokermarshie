@@ -2,7 +2,7 @@
  * Component:    PokerMarshie AI agents
  * File:         src/agents/ledger.js   (server: /opt/pokermarshie/src/agents/ledger.js)
  * Purpose:      Crash-safe record of API spend, with daily and per-game limits.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Money is in micro-dollars (1 USD = 1,000,000). Before every model call the worst
@@ -16,7 +16,10 @@
  *               An exclusive lock file guards against a second writer on the same volume.
  *               The files hold no prompts, cards or names.
  * Dependencies: node:fs, node:path, node:crypto
- * Change log:   1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 section 6, notes P1, P4)
+ * Change log:   1.1.0 2026-12-18 review fixes: lock keyed by host + heartbeat, never 'same pid = stale' (M2);
+ *               strict read-back: probe lines skipped, m >= 0, one settlement per id (L2); per-game totals
+ *               rebuilt on load; daily prune on day rollover (L4/L6); 80% warning (L1)
+ *               1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 section 6, notes P1, P4)
  * Architecture: Owned by agents/router.js. One instance per process.
  */
 'use strict';
@@ -24,6 +27,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
+const os = require('node:os');
+
+const LOCK_HEARTBEAT_MS = 20_000;
+const LOCK_STALE_MS = 90_000;
 
 const DAY_MS = 86_400_000;
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -47,6 +54,9 @@ class SpendLedger {
     this.paused = null;         // reason string when writes are not possible
     this.lockPath = path.join(dir, 'spend.lock');
     this._probeTimer = null;
+    this._heartbeat = null;
+    this._warnedDay = null;
+    this._lastDay = null;
   }
 
   /** Take the lock and read today's spend. Never throws: problems pause the ledger. */
@@ -64,30 +74,43 @@ class SpendLedger {
 
   stop() {
     if (this._probeTimer) clearInterval(this._probeTimer);
+    if (this._heartbeat) clearInterval(this._heartbeat);
     try {
       const held = fs.readFileSync(this.lockPath, 'utf8');
       if (held === this._lockToken) fs.unlinkSync(this.lockPath);
     } catch { /* not ours or gone */ }
   }
 
+  /**
+   * Exclusive writer lock on the volume (M2). The token holds this container's host name, pid and a
+   * random nonce; the holder refreshes the file's mtime every 20 s. A lock counts as stale only if
+   * its heartbeat is older than 90 s, or it names this same host and pid (our own previous life,
+   * e.g. the container restarted). Pids alone mean nothing across containers (all are pid 1).
+   */
   _takeLock() {
-    this._lockToken = `${process.pid}:${randomBytes(8).toString('hex')}`;
+    this._lockToken = `${os.hostname()}:${process.pid}:${randomBytes(8).toString('hex')}`;
     try {
       fs.writeFileSync(this.lockPath, this._lockToken, { flag: 'wx' });
-      return;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
+      const held = String(fs.readFileSync(this.lockPath, 'utf8'));
+      const [host, pid] = held.split(':');
+      const age = Date.now() - fs.statSync(this.lockPath).mtimeMs;
+      const ourOldSelf = host === os.hostname() && Number(pid) === process.pid;
+      if (!ourOldSelf && age < LOCK_STALE_MS) {
+        const err = new Error(`another process holds the spend ledger (${host})`); err.code = 'LOCKED'; throw err;
+      }
+      fs.writeFileSync(this.lockPath, this._lockToken);
     }
-    // A lock exists. It is stale if its pid is ours (container restart: we are pid 1 again)
-    // or no longer running; otherwise another writer holds it.
-    const held = String(fs.readFileSync(this.lockPath, 'utf8'));
-    const pid = Number(held.split(':')[0]);
-    let alive = false;
-    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-      try { process.kill(pid, 0); alive = true; } catch (err) { alive = err.code === 'EPERM'; }
+    if (!this._heartbeat) {
+      this._heartbeat = setInterval(() => {
+        try {
+          if (fs.readFileSync(this.lockPath, 'utf8') !== this._lockToken) { this._pause('lock taken by another process'); return; }
+          const t = new Date(); fs.utimesSync(this.lockPath, t, t);
+        } catch (e) { this._pause(`lock lost: ${e.code || e.message}`); }
+      }, LOCK_HEARTBEAT_MS);
+      this._heartbeat.unref?.();
     }
-    if (alive) { const e = new Error('another process holds the spend ledger'); e.code = 'LOCKED'; throw e; }
-    fs.writeFileSync(this.lockPath, this._lockToken);
   }
 
   _file(day) { return path.join(this.dir, `spend-${day}.log`); }
@@ -97,19 +120,28 @@ class SpendLedger {
     try { text = fs.readFileSync(this._file(day), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     let total = 0;
     const reserved = new Map();
+    const settled = new Set();
+    const games = new Map();
+    const addGame = (g, m) => { if (g) games.set(g, (games.get(g) || 0) + m); };
+    const valid = (m) => Number.isSafeInteger(m) && m >= 0;
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
       let rec;
       try { rec = JSON.parse(line); } catch { total += this.maxRes; continue; }   // torn or corrupt line
       if (!rec || typeof rec !== 'object') { total += this.maxRes; continue; }
-      if (rec.t === 'r' && Number.isSafeInteger(rec.m)) { reserved.set(rec.id, rec); total += rec.m; this._addGame(rec.g, rec.m); }
-      else if (rec.t === 's' && Number.isSafeInteger(rec.m) && reserved.has(rec.id)) {
+      if (rec.t === 'p') continue;                                                  // probe write: no money
+      if (rec.t === 'r' && valid(rec.m) && typeof rec.id === 'string' && !reserved.has(rec.id)) {
+        reserved.set(rec.id, rec); total += rec.m; addGame(rec.g, rec.m);
+      } else if (rec.t === 's' && valid(rec.m) && reserved.has(rec.id) && !settled.has(rec.id)) {
+        settled.add(rec.id);
         const r = reserved.get(rec.id);
         const delta = rec.m - r.m;          // settlement replaces the reservation
-        total += delta; this._addGame(r.g, delta);
-      } else total += this.maxRes;
+        total += delta; addGame(r.g, delta);
+      } else total += this.maxRes;          // anything else (duplicate, negative, unknown) costs the maximum
     }
     this.days.set(day, total);
+    // per-game totals for this day are rebuilt, never added twice (L2)
+    for (const [g, m] of games) this.games.set(g, m);
   }
 
   _addGame(gameId, micros) { if (gameId) this.games.set(gameId, (this.games.get(gameId) || 0) + micros); }
@@ -153,9 +185,20 @@ class SpendLedger {
 
   spentToday() {
     const day = utcDay(this.now());
+    if (day !== this._lastDay) {
+      // day rollover: drop old totals and prune old files daily, not only at start-up (L4/L6)
+      if (this._lastDay) {
+        for (const d of [...this.days.keys()]) if (d < day && !this._hasOpen(d)) this.days.delete(d);
+        try { this._pruneOldFiles(); } catch { /* best effort */ }
+        if (this.games.size > 5000) this.games.clear();
+      }
+      this._lastDay = day;
+    }
     if (!this.days.has(day)) { try { this._loadDay(day); } catch { this.days.set(day, 0); } }
     return this.days.get(day) || 0;
   }
+
+  _hasOpen(day) { for (const r of this.open.values()) if (r.day === day) return true; return false; }
   spentForGame(gameId) { return this.games.get(gameId) || 0; }
 
   /** Why a reservation of `micros` for `gameId` may not be made, or null. */
@@ -183,6 +226,10 @@ class SpendLedger {
     this.open.set(id, { day, micros, gameId });
     this.days.set(day, (this.days.get(day) || 0) + micros);
     this._addGame(gameId, micros);
+    if (this.days.get(day) >= this.daily * 0.8 && this._warnedDay !== day) {
+      this._warnedDay = day;
+      if (this.log) this.log.warn('AI spend reached 80% of the daily budget', { spentUsd: +(this.days.get(day) / 1e6).toFixed(4), budgetUsd: this.daily / 1e6 });
+    }
     return id;
   }
 

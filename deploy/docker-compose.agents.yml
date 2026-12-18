@@ -1,15 +1,26 @@
 # Component:    PokerMarshie deploy
 # File:         deploy/docker-compose.agents.yml
 # Purpose:      Turn on Claude AI levels: mounts the API key as a secret file. PM decision (API spend).
-# Version:      1.0.0
+# Version:      1.0.1
 # Last updated: 2026-12-18
 # Author:       Claude (architect)
-# Description:  Put the key in /opt/pokermarshie/secrets/anthropic_api_key (mode 600, owned by the deploy
-#               user; never committed; .gitignore covers secrets/). Then:
-#               docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml up -d
+# Description:  Put the key in /opt/pokermarshie/secrets/anthropic_api_key, readable only by the container
+#               user (uid 1000, `node`); never committed (.gitignore covers secrets/):
+#                 sudo install -d -m 700 -o 1000 -g 1000 /opt/pokermarshie/secrets
+#                 sudo install -m 400 -o 1000 -g 1000 /dev/stdin /opt/pokermarshie/secrets/anthropic_api_key
+#                 (paste the key, then Ctrl-D; it is never echoed or stored in shell history)
+#               Check the container can read it, without printing it:
+#                 docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml run --rm \
+#                   --entrypoint sh pokermarshie -c 'test -r /run/secrets/anthropic_api_key && echo readable'
+#               Live smoke test (one tiny call per model, well under one US cent, not in the ledger):
+#                 docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml run --rm \
+#                   pokermarshie node scripts/agent-smoke.js
+#               Then start with agents on:
+#                 docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml up -d
 #               Emergency stop without a restart: create AGENTS_STOP in the state volume:
 #               docker compose exec pokermarshie touch /var/lib/pokermarshie/AGENTS_STOP
-# Change log:   1.0.0 2026-12-18 first version (PKG-005a)
+# Change log:   1.0.1 2026-12-18 key owned by uid 1000 mode 400, readability check, smoke test command (review)
+#               1.0.0 2026-12-18 first version (PKG-005a)
 services:
   pokermarshie:
     environment:

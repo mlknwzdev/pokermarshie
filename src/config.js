@@ -10,7 +10,8 @@
  *               running with a surprising value. Values are never logged if marked secret
  *               (none today).
  * Dependencies: none
- * Change log:   1.1.0 2026-12-18 AI agent settings (PKG-005a); `num` kind for prices; cross-field checks
+ * Change log:   1.1.0 2026-12-18 (review fix M3: with agents on, every price must be > 0 and output >= input)
+ *               AI agent settings (PKG-005a); `num` kind for prices; cross-field checks
  *               1.0.0 2026-12-18 first version (PKG-002)
  * Architecture: Loaded once by server.js; passed to every module that needs settings.
  */
@@ -83,8 +84,15 @@ function parse(env = process.env) {
       out[key] = v;
     }
   }
-  if (out.aiAgentMode === 'on' && out.agentTimeoutMs > out.actionSeconds * 1000 - 2000) {
-    errors.push('AGENT_TIMEOUT_MS must be at least 2000 below ACTION_SECONDS x 1000');
+  if (out.aiAgentMode === 'on') {
+    if (out.agentTimeoutMs > out.actionSeconds * 1000 - 2000) errors.push('AGENT_TIMEOUT_MS must be at least 2000 below ACTION_SECONDS x 1000');
+    // a zero or tiny price would make every spend limit count nothing
+    for (const m of ['Haiku', 'Sonnet']) {
+      const pin = out[`agentPrice${m}In`], pout = out[`agentPrice${m}Out`];
+      if (!(pin >= 0.01)) errors.push(`AGENT_PRICE_${m.toUpperCase()}_IN must be at least 0.01 (USD per million tokens)`);
+      if (!(pout >= pin)) errors.push(`AGENT_PRICE_${m.toUpperCase()}_OUT must be at least the input price`);
+    }
+    if (!(out.agentDailyBudgetUsd > 0)) errors.push('AGENT_DAILY_BUDGET_USD must be above 0');
   }
   if (errors.length) throw new ConfigError(`Invalid configuration: ${errors.join('; ')}`);
   // derived values in milliseconds, used by the engine

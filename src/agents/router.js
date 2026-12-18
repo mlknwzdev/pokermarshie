@@ -3,7 +3,7 @@
  * File:         src/agents/router.js   (server: /opt/pokermarshie/src/agents/router.js)
  * Purpose:      Decide whether an AI seat's decision may go to a Claude model, start the call
  *               with its spend reserved, and keep the circuit breaker, stop file and labels.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  begin() returns null whenever the model must not be used (switched off by a config
@@ -13,7 +13,9 @@
  *               cost(micros) = tokens x price. Before sending, the worst case is reserved: request
  *               body bytes (an upper bound on input tokens) x input price + max_tokens x output price.
  * Dependencies: node:fs, ./claude.js, ./agentview.js, ./ledger.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 sections 3, 5, 6, 7, 9)
+ * Change log:   1.1.0 2026-12-18 review fixes: pause checks use the smallest real reservation for the tier and
+ *               labels include the presence gate (L3); dailyBudgetSpent per tier for the lobby (L2)
+ *               1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 sections 3, 5, 6, 7, 9)
  * Architecture: Created by server.js when AI_AGENT_MODE=on; used by Table in engine/tournament.js.
  */
 'use strict';
@@ -55,26 +57,32 @@ class AgentRouter {
     return this._stopCache.present;
   }
 
-  /** Reason the models are paused for this game right now, or null. */
-  pausedReason(gameId) {
+  /** The smallest reservation a real call of this tier needs (smallest request we ever send). */
+  _minReserve(tier) {
+    const p = this.prices[tier] || this.prices.haiku;
+    return Math.ceil(1600 * p.in + MAX_TOKENS * p.out);
+  }
+
+  /** Reason the models are paused for this game and tier right now, or null. */
+  pausedReason(gameId, tier = 'haiku') {
     if (this.disabled) return 'disabled';
     if (this._stopPresent()) return 'stopped';
     if (this.now() < this.breakerUntil) return 'breaker';
     if (this.ledger.paused) return 'ledger';
-    const minReserve = 1;   // any further spend
-    const r = this.ledger.refusal(minReserve, gameId || '-');
+    const r = this.ledger.refusal(this._minReserve(tier), gameId || '-');
     if (r === 'daily') return 'daily';
     if (gameId && r === 'game') return 'game';
     return null;
   }
 
-  /** Text for AI seats of a game at this tier. */
-  labelFor(tier, gameId) {
+  /** Text for AI seats of a game at this tier; `present` = a human is present (design section 7). */
+  labelFor(tier, gameId, present = true) {
     if (!MODEL_LABEL[tier]) return 'AI (built-in)';
-    return this.pausedReason(gameId) ? 'AI (built-in), Claude paused' : `AI (${MODEL_LABEL[tier]})`;
+    return !present || this.pausedReason(gameId, tier) ? 'AI (built-in), Claude paused' : `AI (${MODEL_LABEL[tier]})`;
   }
 
-  dailyBudgetSpent() { return this.pausedReason(null) === 'daily'; }
+  /** True when no further call of this tier fits today's budget (lobby shows the level unavailable). */
+  dailyBudgetSpent(tier = 'sonnet') { return this.pausedReason(null, tier) === 'daily' || !!this.disabled; }
 
   _cost(tier, usage) {
     const p = this.prices[tier];
@@ -87,7 +95,7 @@ class AgentRouter {
    */
   begin({ gameId, tier, hand, seat, info }) {
     if (!MODEL_LABEL[tier]) return null;
-    if (this.pausedReason(gameId)) return null;
+    if (this.pausedReason(gameId, tier)) return null;
     if (this.inflight >= this.maxInflight) { this.stats.fallbacks++; return null; }
 
     const prep = this.client.prepare({

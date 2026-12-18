@@ -4,11 +4,14 @@
  * Purpose:      AI agent seats (PKG-005a): client parsing and errors, spend ledger, router limits,
  *               whole tournaments with mocked models in virtual time, prompt privacy, key secrecy,
  *               and the switch-off path.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert, node:fs, node:os, node:path, ./helpers.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-005a)
+ * Change log:   1.1.0 2026-12-18 review round 1: Pro cap, daily stop, stop reasons, usage rules, retry-after,
+ *               limits through the router, TLS refusal, prices, switch off via createApp, lock across
+ *               containers, ledger read-back, deep redaction, presence per game, applied answers
+ *               1.0.0 2026-12-18 first version (PKG-005a)
  */
 'use strict';
 
@@ -158,11 +161,11 @@ test('ledger: write failure fails closed and the probe resumes it; a live second
 });
 
 // ---------------- router ----------------
-function mkRouter({ transport, dir = tmpDir(), daily = 1e9, perGame = 1e9 } = {}) {
+function mkRouter({ transport, dir = tmpDir(), daily = 1e9, perGame = 1e9, maxInflight = 2 } = {}) {
   const ledger = new SpendLedger({ dir, dailyBudgetMicros: daily, perGameMicros: perGame, maxReservationMicros: 1, log: silent }).start();
   const router = new AgentRouter({
     client: new ClaudeClient({ apiKey: FAKE_KEY, transport }), ledger, models: MODELS, prices: PRICES,
-    timeoutMs: 200, maxInflight: 2, stopFile: path.join(dir, 'AGENTS_STOP'), log: silent,
+    timeoutMs: 200, maxInflight, stopFile: path.join(dir, 'AGENTS_STOP'), log: silent,
   });
   return { router, ledger, dir };
 }
@@ -282,7 +285,7 @@ for (const [name, respond] of Object.entries(scenarios)) {
   test(`tournament with model seats (${name}) finishes, conserves chips, places 1..N`, async () => {
     const { t, transport, chipErrors, router } = await runAgentTournament({ format: name === 'mixed' ? 'e18' : 'six', tier: name === 'good' ? 'sonnet' : 'haiku', respond });
     const st = router.stats;
-    if (name === 'good') assert.ok(st.ok > 0 && st.ok >= st.calls * 0.9, `answers applied: ${JSON.stringify(st)}`);
+    if (name === 'good') assert.ok(st.applied > 0 && st.applied >= st.calls * 0.8, `answers applied: ${JSON.stringify(st)}`);
     if (name === 'never' || name === 'late') assert.ok(st.fallbacks >= st.calls * 0.9, `fallback acted: ${JSON.stringify(st)}`);
     if (name === 'illegal') assert.ok(st.corrected > 0, `illegal raises corrected: ${JSON.stringify(st)}`);
     if (name === 'mixed') assert.ok(st.ok > 0 && st.fallbacks > 0, JSON.stringify(st));
@@ -351,4 +354,163 @@ test('switch off: no agents, no key read, no AI fields, one game per format as b
   }
   lobby.stop();
   assert.throws(() => parse({ AI_AGENT_MODE: 'on', ACTION_SECONDS: '6', AGENT_TIMEOUT_MS: '6000' }), /AGENT_TIMEOUT_MS/);
+});
+
+
+// ---------------- review round 1 regressions ----------------
+test('client: stop reasons other than tool_use, usage only from a valid 200, capped body, reset', async () => {
+  const { usageOf, readCapped, MAX_BODY } = require('../src/agents/claude');
+  for (const sr of ['max_tokens', 'pause_turn', 'model_context_window_exceeded', 'refusal', 'end_turn']) {
+    assert.equal(parseAnswer({ stop_reason: sr, content: [{ type: 'tool_use', name: 'act', input: { action: 'call' } }] }), null, sr);
+  }
+  assert.equal(usageOf({ usage: {} }), null);
+  assert.equal(usageOf({ usage: { input_tokens: '1200', output_tokens: 60 } }), null);
+  assert.equal(usageOf({ usage: { input_tokens: -5, output_tokens: 60 } }), null);
+  assert.equal(usageOf({ usage: { input_tokens: 1.5, output_tokens: 60 } }), null);
+  assert.deepEqual(usageOf({ usage: { input_tokens: 100, output_tokens: 7, cache_read_input_tokens: 50 } }), { input: 150, output: 7 });
+  // usage in a 500 body is ignored
+  const c = new ClaudeClient({ apiKey: FAKE_KEY, transport: mockTransport(() => ({ status: 500, body: JSON.stringify({ usage: { input_tokens: 0, output_tokens: 0 } }) })) });
+  assert.equal((await c.prepare({ model: 'm', system: 's', user: '{}', timeoutMs: 100 }).send().result).usage, null);
+  // connection reset
+  const reset = new ClaudeClient({ apiKey: FAKE_KEY, transport: () => ({ abort() {}, done: Promise.reject(Object.assign(new Error('reset'), { code: 'ECONNRESET' })) }) });
+  assert.equal((await reset.prepare({ model: 'm', system: 's', user: '{}', timeoutMs: 100 }).send().result).kind, 'network');
+  // oversized body
+  const { PassThrough } = require('node:stream');
+  const st = new PassThrough();
+  let tooLarge = false;
+  const p = readCapped(st, () => { tooLarge = true; });
+  st.write(Buffer.alloc(MAX_BODY)); st.write(Buffer.alloc(10)); st.end();
+  await assert.rejects(p, /too large/);
+  assert.ok(tooLarge);
+});
+
+test('router: missing usage keeps the reservation charged; retry-after stretches the breaker; game and daily limits', async () => {
+  const h = dealt();
+  {
+    const { router, ledger } = mkRouter({ transport: mockTransport(() => ({ status: 200, body: JSON.stringify({ stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'act', input: { action: 'fold' } }] }) })) });
+    const call = router.begin({ gameId: 'g', tier: 'sonnet', hand: h, seat: h.toAct, info: INFO });
+    await call.result;
+    assert.ok(ledger.spentToday() > 6000, `reservation stays charged: ${ledger.spentToday()}`);
+    ledger.stop();
+  }
+  {
+    const { router, ledger } = mkRouter({ transport: mockTransport(() => ({ status: 429, headers: { 'retry-after': '600' }, body: '{}' })) });
+    for (let i = 0; i < 5; i++) await router.begin({ gameId: 'g', tier: 'haiku', hand: h, seat: h.toAct, info: INFO }).result;
+    assert.ok(router.breakerUntil - Date.now() > 500_000, 'breaker follows retry-after (600 s)');
+    ledger.stop();
+  }
+  {
+    // per game: room for exactly 2 Sonnet reservations of this hand; daily: room for 3
+    const probe = mkRouter({ transport: mockTransport(() => ({ never: true })) });
+    const one = probe.router.client.prepare({ model: MODELS.sonnet, system: require('../src/agents/agentview').systemPrompt('sonnet'), user: JSON.stringify(agentView(h, h.toAct, INFO)), timeoutMs: 1 }).bytes;
+    probe.ledger.stop();
+    const res = Math.ceil(one * 2 + 300 * 10);
+    const { router, ledger } = mkRouter({ transport: mockTransport(() => ({ never: true })), daily: res * 3 + 10, perGame: res * 2 + 10, maxInflight: 10 });
+    const b = () => router.begin({ gameId: 'g1', tier: 'sonnet', hand: h, seat: h.toAct, info: INFO });
+    assert.ok(b()); assert.ok(b());
+    assert.equal(b(), null, 'per-game limit');
+    assert.ok(router.begin({ gameId: 'g2', tier: 'sonnet', hand: h, seat: h.toAct, info: INFO }));
+    assert.equal(router.begin({ gameId: 'g3', tier: 'sonnet', hand: h, seat: h.toAct, info: INFO }), null, 'daily limit');
+    assert.equal(router.dailyBudgetSpent('sonnet'), true);
+    ledger.stop();
+  }
+});
+
+test('lobby: Pro cap holds at registration; Pro refused when the day budget is spent', () => {
+  const clock = new VirtualClock();
+  const config = parse({ AI_AGENT_MODE: 'on', AGENT_MAX_PRO_RUNNING: '2' });
+  const { router, ledger } = mkRouter({ transport: mockTransport(() => ({ never: true })) });
+  const lobby = new Lobby(config, clock, { agents: router });
+  const pros = [...lobby.tournaments.values()].filter((x) => x.aiLevel === 'pro');
+  assert.equal(pros.length, 4);
+  assert.equal(lobby.register({ id: 'a', name: 'Ann' }, pros[0].id, { clientKey: 'k1' }), null);
+  assert.equal(lobby.register({ id: 'b', name: 'Bob' }, pros[1].id, { clientKey: 'k2' }), null);
+  assert.match(lobby.register({ id: 'c', name: 'Cat' }, pros[2].id, { clientKey: 'k3' }), /All Pro tables are busy/);
+  assert.equal(lobby.register({ id: 'd', name: 'Dan' }, pros[0].id, { clientKey: 'k4' }), null, 'joining a Pro game that already has a human is fine');
+  router.dailyBudgetSpent = () => true;
+  assert.match(lobby.register({ id: 'e', name: 'Eve' }, pros[1].id, { clientKey: 'k5' }), /paused for today/);
+  lobby.stop(); ledger.stop();
+});
+
+test('ledger: a second container cannot share the volume; read-back is strict', () => {
+  const dir = tmpDir();
+  // another host's fresh lock
+  fs.writeFileSync(path.join(dir, 'spend.lock'), `other-container:1:abc`);
+  const L = new SpendLedger({ dir, dailyBudgetMicros: 1e9, perGameMicros: 1e9, maxReservationMicros: 1000, log: silent }).start();
+  assert.match(String(L.paused), /LOCKED|another process/);
+  L.stop();
+  // our own previous life (same host and pid) is stale
+  fs.writeFileSync(path.join(dir, 'spend.lock'), `${os.hostname()}:${process.pid}:old`);
+  const L2 = new SpendLedger({ dir, dailyBudgetMicros: 1e9, perGameMicros: 1e9, maxReservationMicros: 1000, log: silent }).start();
+  assert.equal(L2.paused, null);
+  L2.stop();
+  // strict read-back
+  const day = utcDay(Date.now());
+  fs.writeFileSync(path.join(dir, `spend-${day}.log`), [
+    '{"t":"p","at":1}',                                    // probe: free
+    '{"t":"r","id":"a","g":"g","m":5400}',
+    '{"t":"s","id":"a","m":3000}',
+    '{"t":"s","id":"a","m":3000}',                         // duplicate settlement: maximum
+    '{"t":"r","id":"b","g":"g","m":-1000000000000}',       // negative: maximum
+  ].join('\n') + '\n');
+  const L3 = new SpendLedger({ dir, dailyBudgetMicros: 1e9, perGameMicros: 1e9, maxReservationMicros: 1000, log: silent }).start();
+  assert.equal(L3.spentToday(), 3000 + 1000 + 1000);
+  assert.equal(L3.spentForGame('g'), 3000);
+  L3._probe(); L3._probe();
+  assert.equal(L3.spentForGame('g'), 3000, 'probe reloads never double-count games');
+  L3.stop();
+});
+
+test('config: prices must be positive and output >= input when agents are on', () => {
+  assert.throws(() => parse({ AI_AGENT_MODE: 'on', AGENT_PRICE_SONNET_IN: '0' }), /AGENT_PRICE_SONNET_IN/);
+  assert.throws(() => parse({ AI_AGENT_MODE: 'on', AGENT_PRICE_HAIKU_OUT: '0.05' }), /AGENT_PRICE_HAIKU_OUT/);
+  assert.throws(() => parse({ AI_AGENT_MODE: 'on', AGENT_DAILY_BUDGET_USD: '0' }), /AGENT_DAILY_BUDGET_USD/);
+  assert.doesNotThrow(() => parse({ AGENT_PRICE_SONNET_IN: '0' }), 'not checked while off');
+});
+
+test('log: deep values, binary data and error causes are redacted', () => {
+  const lines = [];
+  const log = createLogger({ write: (l) => lines.push(l) });
+  const K = `sk-ant-deep${'Z'.repeat(30)}`;
+  log.info('x', { a: { b: { c: { d: { e: { f: { g: K } } } } } }, arr: [[[[[[[K]]]]]]], buf: Buffer.from(K), deep: { a: { b: { c: { d: { api_key: ['plain', 'secret'].join('') } } } } } });
+  log.error('y', { err: new Error('outer', { cause: new Error(`inner ${K}`) }) });
+  const all = lines.join('\n');
+  assert.ok(!all.includes(K) && !all.includes('plainsecret'));
+  assert.ok(!all.includes('"0":115'), 'Buffer not dumped as bytes');
+});
+
+test('createApp: TLS verification cannot be off; switch off reads no key and makes no request', async () => {
+  const dir = tmpDir();
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
+    assert.throws(() => createApp(parse({ AI_AGENT_MODE: 'on', AGENT_STATE_DIR: dir }), silent, { agentKey: FAKE_KEY, agentTransport: mockTransport(() => ({ never: true })) }), /NODE_TLS_REJECT_UNAUTHORIZED/);
+  } finally { delete process.env.NODE_TLS_REJECT_UNAUTHORIZED; }
+  const https = require('node:https');
+  const keyFile = path.join(dir, 'key-should-not-be-read');
+  fs.writeFileSync(keyFile, 'x');
+  const origRead = fs.readFileSync, origReq = https.request;
+  let readKey = false, requested = false;
+  fs.readFileSync = function (p, ...rest) { if (String(p) === keyFile) readKey = true; return origRead.call(fs, p, ...rest); };
+  https.request = function (...a) { requested = true; return origReq.apply(https, a); };
+  try {
+    const app = createApp(parse({ AGENT_KEY_FILE: keyFile, REGISTRATION_SECONDS: '5' }), silent);
+    assert.equal(app.agents, null);
+    await app.stop({ drain: false });
+  } finally { fs.readFileSync = origRead; https.request = origReq; }
+  assert.equal(readKey, false); assert.equal(requested, false);
+});
+
+test('presence is per game', () => {
+  const { SseHub } = require('../src/http/sse');
+  const { EventEmitter } = require('node:events');
+  const lobby = Object.assign(new EventEmitter(), { get: () => null, tableById: () => null, userByToken: () => null, list: () => [], activeEntryOf: () => null, entriesOf: () => [] });
+  const hub = new SseHub({ lobby, log: silent, maxPerIp: 5, maxTotal: 5 });
+  const req = new EventEmitter();
+  const res = Object.assign(new EventEmitter(), { writeHead() {}, write() {}, writableLength: 0 });
+  hub.open(req, res, { ip: '1.1.1.1', token: null, userId: 'u1', tournamentId: 'aaaaaaaa', tableId: null });
+  assert.equal(hub.isPresent('u1', 'aaaaaaaa'), true);
+  assert.equal(hub.isPresent('u1', 'bbbbbbbb'), false, 'another game is not present');
+  req.emit('close');
+  assert.equal(hub.isPresent('u1', 'aaaaaaaa'), true, 'still present for 60 s');
+  hub.closeAll();
 });

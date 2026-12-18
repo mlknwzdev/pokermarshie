@@ -2,7 +2,7 @@
  * Component:    PokerMarshie AI agents
  * File:         src/agents/claude.js   (server: /opt/pokermarshie/src/agents/claude.js)
  * Purpose:      In-house client for the Claude Messages API, standard library only.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  The host is fixed in code (no setting can change it) and TLS certificates are always
@@ -12,7 +12,10 @@
  *               `act` tool call whose input passes validation. Tests inject a transport through code.
  *               The API key is passed in by the caller and never logged or put in errors.
  * Dependencies: node:https
- * Change log:   1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 section 5)
+ * Change log:   1.1.0 2026-12-18 review fixes: usage accepted only from a 200 with valid token counts, otherwise
+ *               the reservation stays charged (L1); capped body reader exported for tests; own cancel
+ *               reported as timeout (L10)
+ *               1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 section 5)
  * Architecture: Used by agents/router.js.
  */
 'use strict';
@@ -54,19 +57,28 @@ function httpsTransport(payload, apiKey) {
         'anthropic-version': ANTHROPIC_VERSION,
       },
     }, (res) => {
-      const chunks = []; let size = 0;
-      res.on('data', (c) => {
-        size += c.length;
-        if (size > MAX_BODY) { req.destroy(new Error('response too large')); return; }
-        chunks.push(c);
-      });
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
-      res.on('error', reject);
+      readCapped(res, () => req.destroy(new Error('response too large')))
+        .then((body) => resolve({ status: res.statusCode, headers: res.headers, body }), reject);
     });
     req.on('error', reject);
     req.end(payload);
   });
   return { abort: () => req && req.destroy(new Error('aborted')), done };
+}
+
+/** Read a response body, giving up (and calling onTooLarge) past MAX_BODY bytes. */
+function readCapped(stream, onTooLarge) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0; let over = false;
+    stream.on('data', (c) => {
+      if (over) return;
+      size += c.length;
+      if (size > MAX_BODY) { over = true; onTooLarge(); reject(new Error('response too large')); return; }
+      chunks.push(c);
+    });
+    stream.on('end', () => { if (!over) resolve(Buffer.concat(chunks).toString('utf8')); });
+    stream.on('error', (e) => { if (!over) reject(e); });
+  });
 }
 
 /** Validate a model answer. Returns {action, amount?} or null. */
@@ -84,14 +96,14 @@ function parseAnswer(json) {
   return out;
 }
 
+/** Token usage, only if every count is a valid non-negative integer; otherwise null (stay charged). */
 function usageOf(json) {
   const u = json && json.usage;
   if (!u || typeof u !== 'object') return null;
-  const n = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
-  return {
-    input: n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens),
-    output: n(u.output_tokens),
-  };
+  const ok = (v) => Number.isSafeInteger(v) && v >= 0;
+  if (!ok(u.input_tokens) || !ok(u.output_tokens)) return null;
+  for (const k of ['cache_creation_input_tokens', 'cache_read_input_tokens']) if (u[k] !== undefined && u[k] !== null && !ok(u[k])) return null;
+  return { input: u.input_tokens + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), output: u.output_tokens };
 }
 
 class ClaudeClient {
@@ -116,6 +128,7 @@ class ClaudeClient {
     const send = () => {
       const t = this.transport(payload, this._key);
       let timer;
+      let cancelled = false;
       const fail = (kind) => ({ ok: false, kind, answer: null, usage: null, status: null, requestId: null, retryAfterMs: null });
       const timeout = new Promise((resolve) => {
         timer = setTimeout(() => { t.abort(); resolve(fail('timeout')); }, timeoutMs);
@@ -126,7 +139,8 @@ class ClaudeClient {
         const retryAfterMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra, 3600) * 1000 : null;
         let json = null;
         try { json = JSON.parse(res.body); } catch { /* not JSON */ }
-        const base = { status: res.status, requestId, retryAfterMs, usage: usageOf(json) };
+        // usage counts only from a successful response; anything else keeps the reservation charged
+        const base = { status: res.status, requestId, retryAfterMs, usage: res.status === 200 ? usageOf(json) : null };
         if (res.status === 200) {
           const answer = parseAnswer(json);
           return { ...base, ok: !!answer, kind: answer ? 'ok' : 'invalid', answer };
@@ -137,12 +151,12 @@ class ClaudeClient {
           : res.status === 409 || res.status === 413 ? 'invalid'
           : 'server';
         return { ...base, ok: false, kind, answer: null };
-      }, () => fail('network'));
+      }, () => fail(cancelled ? 'timeout' : 'network'));
       const result = Promise.race([work, timeout]).finally(() => clearTimeout(timer));
-      return { cancel: () => t.abort(), result };
+      return { cancel: () => { cancelled = true; t.abort(); }, result };
     };
     return { bytes: Buffer.byteLength(payload), send };
   }
 }
 
-module.exports = { ClaudeClient, parseAnswer, ACT_TOOL, HOST, ANTHROPIC_VERSION, httpsTransport };
+module.exports = { ClaudeClient, parseAnswer, usageOf, readCapped, ACT_TOOL, HOST, ANTHROPIC_VERSION, httpsTransport, MAX_BODY };

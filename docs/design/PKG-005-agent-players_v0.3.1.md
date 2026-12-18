@@ -1,13 +1,16 @@
-# PKG-005 design: AI agent players backed by Claude models (v0.3.0, design only)
+# PKG-005 design: AI agent players backed by Claude models (v0.3.1, design only)
 
 <!--
   Component:    PokerMarshie docs
-  File:         docs/design/PKG-005-agent-players_v0.3.0.md
+  File:         docs/design/PKG-005-agent-players_v0.3.1.md
   Purpose:      Design, spend controls and threat model for AI seats played by Claude models
-  Version:      0.3.0
+  Version:      0.3.1
   Last updated: 2026-12-18
   Author:       Claude (architect)
-  Change log:   0.3.0 2026-12-18 design review round 2 (FAIL: 3 medium): crash-safe ledger (N1), per-client
+  Change log:   0.3.1 2026-12-18 PKG-005a code review: one start-up rule for an unusable ledger (section 9 now
+                matches section 6); measured reserve figures; models fixed per level; Pro cap at registration;
+                presence per game
+                0.3.0 2026-12-18 design review round 2 (FAIL: 3 medium): crash-safe ledger (N1), per-client
                 rule defined (N2), autopilot epoch in the stale check (N3), lows N4-N10
                 0.2.0 2026-12-18 design review round 1 (FAIL: 2 high, 9 medium): budget in money with
                 reservations and a persisted ledger (H1, H2), settle-once inside the game guard (M1),
@@ -26,7 +29,7 @@
 > "proceed with your recommendations"
 
 The recommendations approved:
-1. **Option 1 first:** each format is offered at two AI levels. **Standard:** AI seats use Claude Haiku 5.5. **Pro:** AI seats use Claude Sonnet 5.5. Players choose by which game they join.
+1. **Option 1 first:** each format is offered at two AI levels (the model for each level is fixed in code, so a model is never charged at another model's price). **Standard:** AI seats use Claude Haiku 5.5. **Pro:** AI seats use Claude Sonnet 5.5. Players choose by which game they join.
 2. **Option 2 next:** a player can put their own seat on autopilot with a model from the same list. The seat then shows a visible "AI" badge to everyone.
 3. Models come only from a server-side list. Players never type model names or supply API keys. Opus and Fable are not offered.
 4. Everything ships switched off. Turning it on, and every spend limit, are the PM's decisions.
@@ -141,7 +144,7 @@ Restarts and crash loops therefore never reset the budget. The file holds no pro
 **Hard ceiling outside the service (A5, N5).** The PM sets a monthly spend limit on a dedicated key and workspace in the Anthropic Console. That limit holds even if this service's ledger were lost. Recommendation: daily budget × 31 ≤ the monthly limit (for example $20/day with $620/month), or accept the monthly limit as the backstop that ends spending early in the month. The live smoke test records which status the Console limit returns. Repeated 400s count toward the breaker, so they can't flood the log.
 
 **Worked examples.** Measured from the bot simulations: about 1,200 input tokens and about 60 output tokens per call.
-- Cost per call: Haiku about $0.00015 (reserve $0.00027); Sonnet about $0.0030 (reserve $0.0054).
+- Cost per call: Haiku about $0.00015; Sonnet about $0.0030. Reserves are measured from real request sizes, by the byte-length rule: Haiku $0.00032–$0.00066, Sonnet $0.0065–$0.0134 (2–9 seats, preflop to river). Calls that fail stay charged at these figures, so failures use the budget 2–4.5× faster than settled calls.
 - Calls per game are AI decisions: about 50 for heads-up, about 1,200 for 6-max, about 1,500 for 9-max and about 2,000 for 18 players.
 
 | Format | Standard (Haiku) per game | Pro (Sonnet) per game |
@@ -157,7 +160,7 @@ Restarts and crash loops therefore never reset the budget. The file holds no pro
 |---|---|---|
 | Daily budget (UTC day) | $20 | every AI seat uses the built-in strategy until the next UTC day; labels change (section 7) |
 | Per game | 40% of the daily budget ($8) | the rest of that game uses the built-in strategy |
-| Pro games running at once | 2 | no further Pro game opens |
+| Pro games with a human in them at once | 2 | a further Pro game cannot take its first player (refused with a reason) |
 | Concurrent requests | 8 | extra decisions fall back |
 | Warning | 80% of the daily budget | logged at warn level |
 
@@ -165,7 +168,7 @@ At $20 a day that is about 4 Pro 9-max games, or about 85 Standard 9-max games. 
 
 ## 7. Who triggers spend: presence and abuse (M3, M9, L6, L9)
 
-**A human is present** in a game when all of these hold:
+**A human is present** in a game when all of these hold (presence is counted per game: having another page open does not count):
 - they are still in it (`place == null`);
 - they are not sitting out;
 - they are not on autopilot;
@@ -195,7 +198,7 @@ Model calls are made only while a game has at least one present human. Otherwise
 
 **"Unchanged when off" means:** with both switches off, game results for a fixed deck and seed, every API response, and every live-update message are identical to main a97462b. No outbound connection is made, and the key file is never read. `/healthz` gains agent fields only when the switch is on. The redaction change applies in both modes, and it can only remove secret-looking values.
 
-- **`AI_AGENT_MODE=on`:** start-up checks that the key file is present, the price table and limits are valid, the timeout rule holds, and the state volume can be written. Any failure refuses start-up.
+- **`AI_AGENT_MODE=on`:** start-up refuses if the key file is missing, a price is below 0.01 USD per million tokens or an output price is below its input price, the daily budget is 0, or the timeout rule is broken. An unusable state volume does **not** refuse start-up: the poker service starts with agents paused, as section 6 says, and the reason shows on `/healthz`.
 - **Emergency stop (M5), with no restart and no lost games:** creating the file `/var/lib/pokermarshie/AGENTS_STOP` sends every AI seat to the built-in strategy within 5 s. Removing it resumes. The labels show "Claude paused". For a last resort, revoking the key in the Console leads to 401, which switches agents off (section 5).
 - **Turning a switch off** needs a restart. With `DRAIN_ON_SHUTDOWN=1`, running games finish first, using the built-in strategy once the stop file is in place. Without drain, the restart ends running games as today. The stop file is the way to stop spend without ending games.
 
