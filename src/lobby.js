@@ -4,7 +4,7 @@
  * Purpose:      Keeps one open Sit & Go per format registering at all times, tracks
  *               players' sessions, enforces one active tournament per player and
  *               prunes finished tournaments.
- * Version:      1.0.0
+ * Version:      2.0.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  When a Sit & Go starts, a fresh one of the same format opens. If its
@@ -12,7 +12,8 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events (PKG-002)
+ *               1.0.0 2026-12-18 first version
  * Architecture: Single instance created by server.js; holds all game state in memory.
  */
 'use strict';
@@ -31,6 +32,7 @@ class Lobby extends EventEmitter {
     this.clock = clock;
     this.tournaments = new Map();
     this.sessions = new Map();   // token -> user
+    this.draining = false;
     this.counters = {};
     for (const key of Object.keys(FORMATS)) this.counters[key] = 0;
     for (const key of Object.keys(FORMATS)) this._open(key);
@@ -58,6 +60,7 @@ class Lobby extends EventEmitter {
 
   // ---------- tournaments ----------
   _open(format) {
+    if (this.draining) return null;
     const f = FORMATS[format];
     const n = ++this.counters[format];
     const t = new Tournament({
@@ -66,19 +69,61 @@ class Lobby extends EventEmitter {
       botOnlyAllowed: () => this.botOnlyRunning() < this.config.maxBotOnlyGames && this.running().length < this.config.maxRunning,
     });
     t.on('update', (e) => this.emit('update', e));
-    t.on('started', () => { this._open(format); this.emit('update', { lobby: true }); });
-    t.on('finished', () => this.emit('update', { lobby: true }));
+    const life = (event) => this.emit('tournament', { event, id: t.id, format, humans: t.humans.length });
+    t.on('started', () => { life('started'); this._open(format); this.emit('update', { lobby: true }); });
+    t.on('finished', () => { life('finished'); this.emit('update', { lobby: true }); });
+    t.on('cancelled', () => { life('cancelled'); this.emit('update', { lobby: true }); });
+    t.on('failed', (err) => { this.emit('tournament', { event: 'failed', id: t.id, format, humans: t.humans.length, err }); this.emit('update', { lobby: true }); });
     this.tournaments.set(t.id, t);
     this.emit('update', { lobby: true });
     return t;
   }
+
+  sessionCount() { return this.sessions.size; }
+
+  /** Ids of every tournament (any state) the user has an entry in. */
+  entriesOf(userId) {
+    const out = [];
+    for (const t of this.tournaments.values()) if (t.players.some((p) => p.id === userId)) out.push(t.id);
+    return out;
+  }
+
+  /** One lobby row personalised for a user. */
+  row(id, viewerId) {
+    const t = this.tournaments.get(id);
+    if (!t) return null;
+    const s = t.summary(viewerId);
+    delete s.leaderboard; delete s.places;
+    return s;
+  }
+
+  // ---------- drain (graceful restart) ----------
+  /** Stop opening and starting games; let games with a human still playing finish. */
+  drain() {
+    if (this.draining) return;
+    this.draining = true;
+    for (const t of this.tournaments.values()) {
+      if (t.state === 'registering') t.cancel('The server is restarting. Registration will open again in a few minutes.');
+    }
+    this.drainTick();
+    this.emit('update', { lobby: true });
+  }
+
+  /** End running games in which no human is still playing. */
+  drainTick() {
+    for (const t of this.running()) {
+      if (!t.players.some((p) => !p.isBot && p.place == null)) t.cancel('Stopped for a server restart.');
+    }
+  }
+
+  drained() { return this.running().length === 0; }
 
   running() { return [...this.tournaments.values()].filter((t) => t.state === 'running'); }
   botOnlyRunning() { return this.running().filter((t) => t.humans.length === 0).length; }
 
   activeEntryOf(userId) {
     for (const t of this.tournaments.values()) {
-      if (t.state === 'finished') continue;
+      if (t.state !== 'registering' && t.state !== 'running') continue;
       const p = t.players.find((x) => x.id === userId);
       if (p && p.place == null) return t;
     }
@@ -113,7 +158,7 @@ class Lobby extends EventEmitter {
   }
 
   list(viewerId) {
-    const order = { registering: 0, running: 1, finished: 2 };
+    const order = { registering: 0, running: 1, finished: 2, cancelled: 3, failed: 3 };
     return [...this.tournaments.values()]
       .sort((a, b) => order[a.state] - order[b.state] || a.f.maxPlayers - b.f.maxPlayers || a.startsAt - b.startsAt)
       .map((t) => {
@@ -127,7 +172,7 @@ class Lobby extends EventEmitter {
   _prune() {
     const keepMs = this.config.keepFinishedMs;
     for (const [id, t] of this.tournaments) {
-      if (t.state === 'finished' && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
+      if (['finished', 'cancelled', 'failed'].includes(t.state) && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
     }
     // forget idle sessions after 24h that are not in a live tournament
     const cutoff = Date.now() - 24 * 3600_000;

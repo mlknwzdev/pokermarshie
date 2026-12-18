@@ -1,6 +1,6 @@
-# PokerMarshie design, v1.0.0
+# PokerMarshie design, v1.1.0
 
-<!-- Component: PokerMarshie · File: docs/DESIGN_v1.0.0.md · Version: 1.0.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
+<!-- Component: PokerMarshie · File: docs/DESIGN_v1.1.0.md · Version: 1.1.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
 
 ## PM's request, word for word
 
@@ -26,7 +26,7 @@
 
 - No-Limit Hold'em, 1,500 starting chips, turbo blind schedule (10/20 rising; antes from level 7), 3-minute levels by default.
 - Heads-up: the button posts the small blind and acts first pre-flop and last after the flop.
-- Minimum raise = size of the last full raise. A short all-in raise does not reopen betting for players who have already acted.
+- Minimum raise = size of the last full raise. A short all-in raise does not reopen betting for players who have already acted, unless short raises since their last action add up to a full raise (v1.1.0).
 - Uncalled bets are returned at the end of each betting round. Side pots are built from each player's total contribution; odd chips go to the first winner left of the button.
 - Moving button. Random seating at the start; random seat and a new button draw at the final table.
 - Busting on the same hand: the player who started the hand with more chips finishes higher.
@@ -37,6 +37,18 @@
 
 Five styles (tight-passive, tight-aggressive, loose-aggressive, calling station, maniac). Pre-flop: Chen score adjusted for position, table size and stack depth (push/fold at 12 big blinds or less). After the flop: Monte Carlo equity against random hands for each live opponent, compared with pot odds. Bots only see their own cards.
 
+## Service structure (v1.1.0, PKG-002)
+
+`src/server.js` wires the parts and owns start-up and shutdown. `config.js` validates every setting and refuses to start on a bad value. `log.js` writes JSON lines and redacts secret-looking keys. `http/routes.js` is the API, `http/sse.js` the live-update hub (shared work is serialised once per change, streams are flushed on short timers, slow clients are dropped), `http/static.js` serves the web client from memory, `http/ratelimit.js` is a bounded rate limiter. An error inside one game ends that game only; the server and other games carry on.
+
+## Limits (v1.1.0)
+
+Live streams per client IP (8) and in total (5,000); sessions in total (20,000); new sessions per IP per minute (6); requests per user or IP per second (15); request body 4 KiB; request and header timeouts. Behind Caddy (`TRUST_PROXY=1`) the client IP is the address Caddy appended to `X-Forwarded-For`; earlier entries can be forged and are ignored.
+
+## Drain mode (v1.1.0, switch `DRAIN_ON_SHUTDOWN`, default off)
+
+With the switch on, a stop signal closes registration with a notice to players, ends bot-only games, and lets games with a human still playing finish, up to `DRAIN_MAX_SECONDS` (30 min). `stop_grace_period` in compose is 31 min so Docker does not cut it short. With the switch off, a stop is immediate, as in v1.0.0.
+
 ## Security notes
 
 - Cookie: HttpOnly, SameSite=Strict, Secure behind HTTPS. POSTs must be JSON and same-origin; per-user rate limit.
@@ -46,8 +58,7 @@ Five styles (tight-passive, tight-aggressive, loose-aggressive, calling station,
 
 ## Open items (not done in v1.0.0)
 
-- Persistence across restarts and a drain mode for deploys (a deploy today ends running games).
+- Persistence across restarts (drain mode covers planned deploys; a crash still ends running games).
 - Accounts and passwords; reconnecting on another device needs the same browser cookie.
 - Sound, chat, hand-history export, four-colour deck option.
-- Load test at the guide's target has not been run.
-- Rule edge case: several short all-in raises that together add up to a full raise do not reopen betting.
+- AI agents backed by an LLM (Claude Haiku/Sonnet), proposed to the PM 18 Dec; needs the PM's decision because it adds API spend.

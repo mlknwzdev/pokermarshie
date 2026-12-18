@@ -1,8 +1,8 @@
 # PokerMarshie
 
 <!--
-  Component: PokerMarshie · File: README.md · Version: 1.0.0 · Last updated: 2026-12-18 · Author: Claude (architect)
-  Change log: 1.0.0 2026-12-18 first version
+  Component: PokerMarshie · File: README.md · Version: 1.1.0 · Last updated: 2026-12-18 · Author: Claude (architect)
+  Change log: 1.1.0 2026-12-18 limits, drain mode, load test (PKG-002); 1.0.0 2026-12-18 first version
 -->
 
 No-Limit Texas Hold'em **Sit & Go** tournaments in the browser, modelled on PokerStars Sit & Go:
@@ -26,6 +26,8 @@ Needs Node.js 22 or later. There is nothing to install: the service uses the Nod
 ```
 npm test            # engine + whole-tournament simulations
 npm run dev         # 15-second start timers, 90-second blind levels
+npm run secret-scan
+node scripts/loadtest.js http://127.0.0.1:8080 1000 30 200   # see docs/LOADTEST.md
 ```
 
 Open http://localhost:8080.
@@ -44,6 +46,16 @@ Environment variables (all optional):
 | `MAX_RUNNING` | 30 | Cap on running games |
 | `START_WHEN_FULL` | 0 | 1 = deal as soon as every seat is taken by humans instead of waiting for the timer |
 | `KEEP_FINISHED_MINUTES` | 15 | How long finished games stay in the lobby |
+| `TRUST_PROXY` | 0 (1 in compose) | Read the client IP and HTTPS from Caddy's headers |
+| `MAX_STREAMS_PER_IP` / `MAX_STREAMS_TOTAL` | 8 / 5000 | Open game windows per network and in total |
+| `MAX_SESSIONS` | 20000 | Player names held in memory |
+| `SESSIONS_PER_IP_PER_MINUTE` | 6 | New player names per network per minute |
+| `REQUESTS_PER_SECOND` | 15 | Actions and other POSTs per player per second |
+| `DRAIN_ON_SHUTDOWN` | 0 | Switch: 1 lets running games finish before a restart |
+| `DRAIN_MAX_SECONDS` | 1800 | Longest a restart waits for games |
+| `LOG_LEVEL` | info | debug, info, warn or error (JSON lines) |
+
+A wrong value (for example `LEVEL_SECONDS=abc`) stops the service at start-up with a message naming the setting.
 
 ## Deploy to the VM (Caddy in front)
 
@@ -78,11 +90,13 @@ Changing the Caddyfile is a public route change, so it is the PM's step, per the
 
 ```
 Browser ── HTTPS ──> Caddy ──> pokermarshie container (node:http, no published port)
-                                 src/server.js        HTTP API + Server-Sent Events + static files
+                                 src/server.js        wiring, health, drain and shutdown
+                                 src/config.js, log.js  validated settings, JSON logs
+                                 src/http/            routes (API), sse (live updates), static, ratelimit
                                  src/lobby.js         open Sit & Gos, sessions, one game per player
                                  src/engine/tournament.js  timers, AI fill, blinds, balancing, places
                                  src/engine/hand.js   one hand: betting, side pots, showdown
                                  src/engine/evaluator.js, cards.js, bot.js
 ```
 
-See `docs/DESIGN_v1.0.0.md` for rules and decisions, and `docs/FEATURES.md` for the features record.
+See `docs/DESIGN_v1.1.0.md` for rules and decisions, and `docs/FEATURES.md` for the features record.

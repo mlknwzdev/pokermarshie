@@ -2,14 +2,15 @@
  * Component:    PokerMarshie web client
  * File:         public/app.js   (server: /opt/pokermarshie/public/app.js)
  * Purpose:      Lobby, waiting room and live poker table in the browser.
- * Version:      1.0.0
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Plain JavaScript, no framework. Routes: #/ lobby, #/t/<id> a tournament
  *               (waiting room, then its table), #/t/<id>/<tableId> a specific table of
  *               an 18-player event. One Server-Sent Events stream feeds all live data.
  * Dependencies: browser APIs only
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.1.0 2026-12-18 restart notice banner, cancelled/failed games (PKG-002)
+ *               1.0.0 2026-12-18 first version
  */
 'use strict';
 
@@ -73,6 +74,8 @@ function openStream() {
     const d = JSON.parse(e.data);
     S.offset = d.serverNow - Date.now();
     S.lobby = d.tournaments;
+    S.notice = d.notice || null;
+    renderNotice();
     if (d.me) { S.me = { ...(S.me || {}), name: d.me.name, activeTournament: d.me.activeTournament }; }
     renderWho();
     if (S.route.view === 'lobby') renderLobby();
@@ -106,6 +109,17 @@ function onRoute() {
   if (changed || !S.es) { S.tournament = null; S.table = null; S.actionKey = null; openStream(); }
   document.querySelectorAll('.topnav a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === (r.view === 'lobby' ? '#/' : '#/mine')));
   if (r.view === 'lobby') renderLobby(); else renderTournament();
+}
+
+function renderNotice() {
+  let el = $('#notice');
+  if (!S.notice) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'notice'; el.className = 'notice'; el.setAttribute('role', 'status');
+    document.querySelector('.topbar').after(el);
+  }
+  el.textContent = S.notice;
 }
 
 function renderWho() {
@@ -173,7 +187,7 @@ function renderLobby() {
       <thead><tr><th>Game</th><th>Status</th><th>Blinds</th><th>Players left</th><th></th></tr></thead>
       <tbody>${live.map((t) => `<tr>
         <td>${esc(t.name)}${t.humans.length ? `<div class="sub-line">${esc(t.humans.join(', '))}</div>` : ''}</td>
-        <td><span class="status ${t.state}">${t.state === 'running' ? `Level ${t.level}` : 'Finished'}</span></td>
+        <td><span class="status ${t.state}">${t.state === 'running' ? `Level ${t.level}` : t.state === 'finished' ? 'Finished' : 'Stopped'}</span></td>
         <td class="num">${t.state === 'running' ? `${fmt(t.sb)}/${fmt(t.bb)}${t.ante ? ` ante ${fmt(t.ante)}` : ''}` : ''}</td>
         <td class="num">${t.state === 'running' ? `${t.playersLeft} of ${t.maxPlayers}` : ''}</td>
         <td><a class="btn small" href="#/t/${t.id}">${t.you && t.you.registered && t.you.place == null ? 'Return to table' : t.state === 'running' ? 'Watch' : 'Results'}</a></td>
@@ -315,6 +329,15 @@ function renderTournament() {
   const app = $('#app');
   const t = S.tournament;
   if (!t) { app.innerHTML = `<section class="lobby"><p class="empty">Loading the game…</p></section>`; return; }
+
+  if (t.state === 'cancelled' || t.state === 'failed') {
+    app.innerHTML = `<section class="lobby waiting">
+      <h1>${esc(t.name)}</h1>
+      <p class="lede centered">${esc(t.endReason || 'This game was stopped.')}</p>
+      <p><a class="btn brass" href="#/">Back to the lobby</a></p>
+    </section>`;
+    return;
+  }
 
   if (t.state === 'registering') {
     const mine = t.you && t.you.registered;
