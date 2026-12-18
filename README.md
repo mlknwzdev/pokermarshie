@@ -1,8 +1,8 @@
 # PokerMarshie
 
 <!--
-  Component: PokerMarshie · File: README.md · Version: 1.1.0 · Last updated: 2026-12-18 · Author: Claude (architect)
-  Change log: 1.1.0 2026-12-18 limits, drain mode, load test (PKG-002); 1.0.0 2026-12-18 first version
+  Component: PokerMarshie · File: README.md · Version: 1.2.0 · Last updated: 2026-12-18 · Author: Claude (architect)
+  Change log: 1.2.0 2026-12-18 Claude AI levels and autopilot (PKG-005a/b); 1.1.0 2026-12-18 limits, drain mode, load test (PKG-002); 1.0.0 2026-12-18 first version
 -->
 
 No-Limit Texas Hold'em **Sit & Go** tournaments in the browser, modelled on PokerStars Sit & Go:
@@ -56,6 +56,25 @@ Environment variables (all optional):
 | `LOG_LEVEL` | info | debug, info, warn or error (JSON lines) |
 
 A wrong value (for example `LEVEL_SECONDS=abc`) stops the service at start-up with a message naming the setting.
+
+### Claude AI players (switched off by default; turning them on is the PM's decision)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AI_AGENT_MODE` | off | on = each format is offered as Standard (AI seats played by Claude Haiku 5.5) and Pro (Claude Sonnet 5.5) |
+| `AI_AUTOPILOT` | off | on = players may let Claude play their own seat (AI badge shown to everyone); needs `AI_AGENT_MODE=on` |
+| `AGENT_DAILY_BUDGET_USD` | 20 | Spend limit per UTC day; then every AI seat uses the built-in strategy |
+| `AGENT_GAME_BUDGET_PERCENT` | 40 | Share of the daily budget one game may spend |
+| `AGENT_PRICE_HAIKU_IN` / `_OUT`, `AGENT_PRICE_SONNET_IN` / `_OUT` | 0.10 / 0.50, 2 / 10 | USD per million tokens; keep in line with Anthropic's pricing page |
+| `AGENT_MAX_PRO_RUNNING` | 2 | Pro games with a human in them at once |
+| `PRO_REGISTRATIONS_PER_CLIENT` | 3 | Pro seats per network |
+| `AGENT_TIMEOUT_MS` | 6000 | Longest wait for a model answer (must be 2 s below the turn timer) |
+| `AGENT_MAX_INFLIGHT` | 8 | Model requests at once |
+| `AUTOPILOT_DECISIONS_PER_DAY` / `_PER_CLIENT` | 300 / 600 | Autopilot decisions per player / per network per day |
+| `AGENT_KEY_FILE` | /run/secrets/anthropic_api_key | The API key file (never an environment variable) |
+| `AGENT_STATE_DIR` | /var/lib/pokermarshie | Spend ledger and the `AGENTS_STOP` emergency-stop file |
+
+How to turn them on, the emergency stop and the live smoke test: `deploy/docker-compose.agents.yml`. Design and threat model: `docs/design/PKG-005-agent-players_v0.3.1.md`.
 
 ## Deploy to the VM (Caddy in front)
 

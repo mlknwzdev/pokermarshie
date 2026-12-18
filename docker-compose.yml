@@ -1,13 +1,14 @@
 # Component:    PokerMarshie deploy
 # File:         docker-compose.yml   (server: /opt/pokermarshie/docker-compose.yml)
 # Purpose:      Runs the game container on the server.
-# Version:      1.2.0
+# Version:      1.3.0
 # Last updated: 2026-12-18
 # Author:       Claude (architect)
 # Description:  No published ports: the only way in is Caddy, which must be on the
 #               `pokermarshie_edge` network (see deploy/Caddyfile.pokermarshie).
 #               Uses its own network name so it never touches another project's network.
-# Change log:   1.2.0 2026-12-18 state volume for the AI spend ledger; AI_AGENT_MODE off (PKG-005a)
+# Change log:   1.3.0 2026-12-18 AI_AUTOPILOT off (PKG-005b)
+#               1.2.0 2026-12-18 state volume for the AI spend ledger; AI_AGENT_MODE off (PKG-005a)
 #               1.1.0 2026-12-18 TRUST_PROXY for Caddy, stop grace period for drain mode (PKG-002)
 #               1.0.1 2026-12-18 TRUST_PROXY=1: client IPs come from Caddy (review N1)
 #               1.0.0 2026-12-18 first version
@@ -26,6 +27,7 @@ services:
       DRAIN_ON_SHUTDOWN: "0"      # PM switch: 1 lets running games finish on restart
       DRAIN_MAX_SECONDS: "1800"
       AI_AGENT_MODE: "off"        # PM switch: Claude AI levels; needs deploy/docker-compose.agents.yml for the key
+      AI_AUTOPILOT: "off"         # PM switch: autopilot for players' own seats; needs AI_AGENT_MODE=on
     # must be longer than DRAIN_MAX_SECONDS, or Docker kills the container mid-drain
     stop_grace_period: 31m
     read_only: true

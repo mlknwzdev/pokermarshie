@@ -2,7 +2,7 @@
  * Component:    PokerMarshie web service
  * File:         src/config.js   (server: /opt/pokermarshie/src/config.js)
  * Purpose:      Read, validate and freeze all settings from the environment.
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Every setting has a type, a default and allowed bounds. An invalid value
@@ -10,7 +10,8 @@
  *               running with a surprising value. Values are never logged if marked secret
  *               (none today).
  * Dependencies: none
- * Change log:   1.1.0 2026-12-18 (review fix M3: with agents on, every price must be > 0 and output >= input)
+ * Change log:   1.2.0 2026-12-18 AI_AUTOPILOT switch and daily limits; needs AI_AGENT_MODE=on (PKG-005b)
+ *               1.1.0 2026-12-18 (review fix M3: with agents on, every price must be > 0 and output >= input)
  *               AI agent settings (PKG-005a); `num` kind for prices; cross-field checks
  *               1.0.0 2026-12-18 first version (PKG-002)
  * Architecture: Loaded once by server.js; passed to every module that needs settings.
@@ -52,6 +53,10 @@ const SPEC = [
   ['AGENT_MAX_INFLIGHT', 'agentMaxInflight', 'int', 8, 1, 100],
   ['AGENT_MAX_PRO_RUNNING', 'maxProRunning', 'int', 2, 0, 100],
   ['PRO_REGISTRATIONS_PER_CLIENT', 'proRegistrationsPerClient', 'int', 3, 1, 100],
+  // autopilot for a player's own seat (PKG-005b); PM switch, needs AI_AGENT_MODE=on
+  ['AI_AUTOPILOT', 'aiAutopilot', 'enum', 'off', ['off', 'on']],
+  ['AUTOPILOT_DECISIONS_PER_DAY', 'autopilotPerPlayer', 'int', 300, 1, 100000],
+  ['AUTOPILOT_DECISIONS_PER_CLIENT', 'autopilotPerClient', 'int', 600, 1, 1000000],
 ];
 
 class ConfigError extends Error {}
@@ -84,6 +89,7 @@ function parse(env = process.env) {
       out[key] = v;
     }
   }
+  if (out.aiAutopilot === 'on' && out.aiAgentMode !== 'on') errors.push('AI_AUTOPILOT=on needs AI_AGENT_MODE=on');
   if (out.aiAgentMode === 'on') {
     if (out.agentTimeoutMs > out.actionSeconds * 1000 - 2000) errors.push('AGENT_TIMEOUT_MS must be at least 2000 below ACTION_SECONDS x 1000');
     // a zero or tiny price would make every spend limit count nothing

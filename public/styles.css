@@ -2,10 +2,11 @@
  * Component:    PokerMarshie web client
  * File:         public/styles.css   (server: /opt/pokermarshie/public/styles.css)
  * Purpose:      Look of the lobby and the poker tables (2, 6 and 9 seats; 18 = two 9-seat tables).
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
- * Change log:   1.1.0 2026-12-18 restart notice banner (PKG-002)
+ * Change log:   1.2.0 2026-12-18 autopilot bar (PKG-005b)
+ *               1.1.0 2026-12-18 restart notice banner (PKG-002)
  *               1.0.0 2026-12-18 first version
  */
 :root {
@@ -221,3 +222,8 @@ dialog input { width: 100%; padding: 9px 10px; border-radius: 6px; border: 1px s
 
 /* restart notice (PKG-002) */
 .notice { background: #4a3b16; color: #f5e3b5; border-bottom: 1px solid var(--brass); padding: 8px 24px; text-align: center; }
+
+/* autopilot (PKG-005b) */
+.autopilot { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.autopilot .msg { color: var(--ink-2); font-size: 14px; }
+.autopilot .btn.on { border-color: var(--brass); color: var(--brass-hi); }
