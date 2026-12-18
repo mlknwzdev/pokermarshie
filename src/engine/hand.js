@@ -3,7 +3,7 @@
  * File:         src/engine/hand.js   (server: /opt/pokermarshie/src/engine/hand.js)
  * Purpose:      Play one No-Limit Texas Hold'em hand: blinds/antes, betting rounds,
  *               board, uncalled-bet refunds, side pots and showdown.
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Pure state machine, no timers. The table driver calls act() for the
@@ -15,7 +15,8 @@
  *               uncalled bets are returned at the end of each betting round;
  *               odd chips go to the first winner left of the button.
  * Dependencies: ./cards.js, ./evaluator.js
- * Change log:   1.1.0 2026-12-18 cumulative short all-in raises reopen betting (PKG-002)
+ * Change log:   1.2.0 2026-12-18 internal structured action history `actions` for AI agents (PKG-005a)
+ *               1.1.0 2026-12-18 cumulative short all-in raises reopen betting (PKG-002)
  *               1.0.0 2026-12-18 first version
  * Architecture: Owned by Table in tournament.js (one Hand per dealt hand). No I/O.
  */
@@ -62,6 +63,7 @@ class Hand {
     this.log = [];
     this.actionSeq = 0;         // increments on every state change (for clients)
     this.lastAction = null;     // {seat, type, amount}
+    this.actions = [];          // internal: [{seat, street, type, amount}] (not sent to browsers)
   }
 
   // ---------- seat helpers ----------
@@ -97,6 +99,7 @@ class Hand {
         const a = Math.min(this.ante, p.stack);
         p.stack -= a; p.total += a;           // dead money, not part of `bet`
         if (p.stack === 0) p.allIn = true;
+        if (a > 0) this.actions.push({ seat: p.seat, street: 'preflop', type: 'ante', amount: a });
       }
     }
     const button = this.bySeat.get(this.buttonSeat);
@@ -106,6 +109,7 @@ class Hand {
     const sbPaid = this._put(sbP, this.sbAmount);
     const bbPaid = this._put(bbP, this.bbAmount);
     this.log.push(`${sbP.name} posts small blind ${sbPaid}`, `${bbP.name} posts big blind ${bbPaid}`);
+    this.actions.push({ seat: sbP.seat, street: 'preflop', type: 'sb', amount: sbPaid }, { seat: bbP.seat, street: 'preflop', type: 'bb', amount: bbPaid });
     this.currentBet = this.bbAmount;
     this.minRaise = this.bbAmount;
 
@@ -209,6 +213,7 @@ class Hand {
     p.acted = true;
     p.actedAt = this.currentBet;
     this.lastAction = { seat, type: p.allIn && (type === 'raise' || type === 'call') ? 'allin' : type, amount: p.bet };
+    this.actions.push({ seat, street: this.street, type: this.lastAction.type, amount: p.bet });
     this.toAct = null;
     this.actionSeq++;
     this._setNextToAct(seat);

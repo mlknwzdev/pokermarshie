@@ -4,7 +4,7 @@
  * Purpose:      Keeps one open Sit & Go per format registering at all times, tracks
  *               players' sessions, enforces one active tournament per player and
  *               prunes finished tournaments.
- * Version:      2.0.0
+ * Version:      2.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  When a Sit & Go starts, a fresh one of the same format opens. If its
@@ -12,7 +12,11 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events, one open
+ * Change log:   2.1.0 2026-12-18 (review fix M1: the Pro cap is enforced when a Pro game gets its first human,
+ *               counting Pro games with a human still in them; Pro refused when the day's budget is spent)
+ *               AI levels (PKG-005a): Standard and Pro game per format when agents are on,
+ *               running-Pro cap, Pro registrations per client, reopen on finished, `aiBusy` flag; unchanged when off
+ *               2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events, one open
  *               game per format always (L-c), name validated before eviction (L-b), O(1) LRU
  *               eviction capped at 60/min (review N1) (PKG-002)
  *               1.0.2 2026-12-18 evictIdleSession (review N3); failed games pruned and shown (N4)
@@ -31,17 +35,24 @@ const NAME_RE = /^[A-Za-z0-9_\- ]{2,16}$/;
 const EVICTIONS_PER_MINUTE = 60;
 
 class Lobby extends EventEmitter {
-  constructor(config, clock) {
+  /**
+   * @param {object} config @param {object} clock
+   * @param {object} [agentOpts]  {agents: AgentRouter, presence(userId)} only when AI_AGENT_MODE=on
+   */
+  constructor(config, clock, agentOpts = {}) {
     super();
     this.config = config;
     this.clock = clock;
+    this.agents = agentOpts.agents || null;
+    this.presence = agentOpts.presence || (() => false);
+    this.levels = this.agents ? ['standard', 'pro'] : [null];
     this.tournaments = new Map();
     this.sessions = new Map();   // token -> user
     this.draining = false;
     this.names = new Set();      // lower-case names in use
     this.counters = {};
-    for (const key of Object.keys(FORMATS)) this.counters[key] = 0;
-    for (const key of Object.keys(FORMATS)) this._open(key);
+    for (const key of Object.keys(FORMATS)) for (const lv of this.levels) this.counters[lv ? `${key}:${lv}` : key] = 0;
+    for (const key of Object.keys(FORMATS)) for (const lv of this.levels) this._open(key, lv);
     this._pruneTimer = setInterval(() => this._prune(), 60_000);
     this._pruneTimer.unref?.();
   }
@@ -103,19 +114,36 @@ class Lobby extends EventEmitter {
   }
 
   // ---------- tournaments ----------
-  _open(format) {
+  /** Pro games that can spend: registering or running with a human still in them. */
+  _proWithHumans(except) {
+    let n = 0;
+    for (const t of this.tournaments.values()) {
+      if (t === except || t.aiLevel !== 'pro' || (t.state !== 'registering' && t.state !== 'running')) continue;
+      if (t.players.some((p) => !p.isBot && p.place == null)) n++;
+    }
+    return n;
+  }
+
+  _open(format, level = null) {
     if (this.draining) return null;
     const f = FORMATS[format];
-    const n = ++this.counters[format];
+    const ck = level ? `${format}:${level}` : format;
+    const n = ++this.counters[ck];
+    const label = level ? `${f.label} ${level === 'pro' ? 'Pro' : 'Standard'}` : f.label;
     const t = new Tournament({
-      format, name: `${f.label} Sit & Go #${n}`, startsInMs: this.config.registrationMs, clock: this.clock,
+      format, name: `${label} Sit & Go #${n}`, startsInMs: this.config.registrationMs, clock: this.clock,
       opts: { levelMs: this.config.levelMs, actionMs: this.config.actionMs },
       botOnlyAllowed: () => this.botOnlyRunning() < this.config.maxBotOnlyGames && this.running().length < this.config.maxRunning,
+      ...(level ? {
+        agents: this.agents, agentTier: level === 'pro' ? 'sonnet' : 'haiku',
+        agentTimeoutMs: this.config.agentTimeoutMs, presence: this.presence,
+      } : {}),
     });
+    if (level) t.aiLevel = level;
     t.on('update', (e) => this.emit('update', e));
     const life = (event) => this.emit('tournament', { event, id: t.id, format, humans: t.humans.length });
-    t.on('started', () => { life('started'); this._open(format); this.emit('update', { lobby: true }); });
-    t.on('finished', () => { life('finished'); this.emit('update', { lobby: true }); });
+    t.on('started', () => { life('started'); this._open(format, level); this.emit('update', { lobby: true }); });
+    t.on('finished', () => { life('finished'); this._ensureOpen(); this.emit('update', { lobby: true }); });
     t.on('cancelled', () => { life('cancelled'); this._ensureOpen(); this.emit('update', { lobby: true }); });
     t.on('failed', (err) => { this.emit('tournament', { event: 'failed', id: t.id, format, humans: t.humans.length, err }); this._ensureOpen(); this.emit('update', { lobby: true }); });
     this.tournaments.set(t.id, t);
@@ -138,6 +166,7 @@ class Lobby extends EventEmitter {
     if (!t) return null;
     const s = t.summary(viewerId);
     delete s.leaderboard; delete s.places;
+    if (this._proBusy(t)) s.aiBusy = true;
     return s;
   }
 
@@ -166,8 +195,10 @@ class Lobby extends EventEmitter {
   _ensureOpen() {
     if (this.draining) return;
     for (const key of Object.keys(FORMATS)) {
-      const open = [...this.tournaments.values()].some((t) => t.f.key === key && t.state === 'registering');
-      if (!open) this._open(key);
+      for (const lv of this.levels) {
+        const open = [...this.tournaments.values()].some((t) => t.f.key === key && (t.aiLevel || null) === lv && t.state === 'registering');
+        if (!open) this._open(key, lv);
+      }
     }
   }
 
@@ -183,14 +214,28 @@ class Lobby extends EventEmitter {
     return null;
   }
 
-  register(user, tournamentId) {
+  register(user, tournamentId, { clientKey = null } = {}) {
     const t = this.tournaments.get(tournamentId);
     if (!t) return 'Tournament not found';
+    if (t.aiLevel === 'pro' && t.state === 'registering') {
+      if (this.agents.dailyBudgetSpent('sonnet')) return 'Pro games are paused for today. Try a Standard game.';
+      const hasHuman = t.players.some((p) => !p.isBot);
+      if (!hasHuman && this._proWithHumans(t) >= this.config.maxProRunning) return 'All Pro tables are busy right now. Try again shortly or join a Standard game.';
+    }
+    if (t.aiLevel === 'pro' && clientKey) {
+      let mine = 0;
+      for (const x of this.tournaments.values()) {
+        if (x.aiLevel !== 'pro' || (x.state !== 'registering' && x.state !== 'running')) continue;
+        mine += x.players.filter((p) => !p.isBot && p.place == null && p.clientKey === clientKey).length;
+      }
+      if (mine >= this.config.proRegistrationsPerClient) return 'Too many Pro seats from your network right now';
+    }
     const active = this.activeEntryOf(user.id);
     if (active && active !== t) return `You are already in ${active.name}`;
     if (t.state === 'registering' && t.players.length + 1 > t.f.maxPlayers) return 'Tournament is full';
     if (t.state === 'registering' && this.running().length >= this.config.maxRunning) return 'The server is at capacity, please try again shortly';
     const err = t.register(user);
+    if (!err && clientKey) { const p = t.players.find((x) => x.id === user.id); if (p) p.clientKey = clientKey; }
     // a full Sit & Go may start early if configured; otherwise it still waits for its timer
     if (!err && this.config.startWhenFull && t.players.length === t.f.maxPlayers) t._guard(() => t.start());
     return err;
@@ -210,6 +255,12 @@ class Lobby extends EventEmitter {
     return t ? t.tables.find((x) => x.id === tableId) || null : null;
   }
 
+  /** A Pro game that cannot take its first human now because the Pro cap is reached (review N3). */
+  _proBusy(t) {
+    return t.aiLevel === 'pro' && t.state === 'registering' && !t.players.some((p) => !p.isBot)
+      && this._proWithHumans(t) >= this.config.maxProRunning;
+  }
+
   list(viewerId) {
     const order = { registering: 0, running: 1, finished: 2, cancelled: 3, failed: 3 };
     return [...this.tournaments.values()]
@@ -218,6 +269,7 @@ class Lobby extends EventEmitter {
         const s = t.summary(viewerId);
         // lobby rows are light: no per-player lists
         delete s.leaderboard; delete s.places;
+        if (this._proBusy(t)) s.aiBusy = true;
         return s;
       });
   }

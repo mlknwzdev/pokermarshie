@@ -2,14 +2,15 @@
  * Component:    PokerMarshie web client
  * File:         public/app.js   (server: /opt/pokermarshie/public/app.js)
  * Purpose:      Lobby, waiting room and live poker table in the browser.
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Plain JavaScript, no framework. Routes: #/ lobby, #/t/<id> a tournament
  *               (waiting room, then its table), #/t/<id>/<tableId> a specific table of
  *               an 18-player event. One Server-Sent Events stream feeds all live data.
  * Dependencies: browser APIs only
- * Change log:   1.1.0 2026-12-18 restart notice banner, cancelled/failed games (PKG-002)
+ * Change log:   1.2.0 2026-12-18 AI levels (Standard/Pro) and live AI labels when agents are on (PKG-005a)
+ *               1.1.0 2026-12-18 restart notice banner, cancelled/failed games (PKG-002)
  *               1.0.1 2026-12-18 reconnect the live stream with back-off after it is refused or lost (review N1)
  *               1.0.0 2026-12-18 first version
  */
@@ -165,18 +166,23 @@ function clockText(ms) {
 
 function renderLobby() {
   const app = $('#app');
-  const open = FORMAT_ORDER.map((f) => S.lobby.find((t) => t.format === f && t.state === 'registering')).filter(Boolean);
+  // one card per open game: per format, or per format and AI level when Claude agents are on
+  const open = FORMAT_ORDER.flatMap((f) => S.lobby.filter((t) => t.format === f && t.state === 'registering')
+    .sort((a, b) => (a.aiLevel === 'pro') - (b.aiLevel === 'pro')));
+  const agentsOn = open.some((t) => t.aiLevel);
   const live = S.lobby.filter((t) => t.state !== 'registering');
   const myId = S.me && S.me.activeTournament;
   app.innerHTML = `
   <section class="lobby">
     <h1>Texas Hold'em Sit &amp; Go</h1>
     <p class="lede">Every game starts when its clock runs out. Take a seat before then; any seat still empty is filled by an AI player, so the table is always full.</p>
+    ${agentsOn ? '<p class="lede">Standard games use Claude Haiku and Pro games use Claude Sonnet for their AI players. To choose actions, the game state (cards, bets, seat numbers, never names) is sent to Anthropic.</p>' : ''}
     <div class="formats">
       ${open.map((t) => {
         const mine = t.you && t.you.registered;
         return `<article class="format${mine ? ' is-mine' : ''}">
-          <h2>${esc(t.formatLabel)}</h2>
+          <h2>${esc(t.formatLabel)}${t.aiLevel ? (t.aiLevel === 'pro' ? ' Pro' : ' Standard') : ''}</h2>
+          ${t.aiLabel ? `<p class="note">${t.aiAvailable === false ? 'Claude is paused for today: AI players use the built-in strategy' : esc(t.aiLabel.replace(/^AI/, 'AI players'))}</p>` : ''}
           <div class="mini">${miniSvg(t)}</div>
           <div class="countdown num" data-deadline="${t.startsAt}">${clockText(t.startsAt - now())}<small>until the deal</small></div>
           <dl>
@@ -189,6 +195,7 @@ function renderLobby() {
           <p class="note">${FORMAT_NOTE[t.format]}</p>
           ${mine
             ? `<div class="row-btns"><a class="btn brass grow" href="#/t/${t.id}">Open waiting room</a><button class="btn" data-unreg="${t.id}">Leave</button></div>`
+            : t.aiBusy ? `<button class="btn" disabled>All Pro tables are busy</button>`
             : `<button class="btn brass" data-reg="${t.id}" ${myId ? 'disabled title="You are already in a game"' : ''}>Take a seat</button>`}
         </article>`;
       }).join('')}
@@ -255,7 +262,7 @@ function tableHtml(tv) {
     html += `<div class="${cls}" data-pos="${p.x},${p.y}">
       <div class="hole">${s.cards.map((c) => cardHtml(c)).join('')}</div>
       <div class="plate">${actTag}
-        <div class="nm" title="${esc(s.name)}">${esc(s.name)}${s.isBot ? '<span class="bot-mark" title="' + esc(s.profile) + '">AI</span>' : ''}</div>
+        <div class="nm" title="${esc(s.name)}">${esc(s.name)}${s.isBot ? '<span class="bot-mark" title="' + esc(s.aiLabel || s.profile) + '">AI</span>' : ''}</div>
         <div class="st">${s.stack === 0 && s.allIn ? 'All-in' : fmt(s.stack)}</div>
         ${s.sittingOut ? '<div class="tag">Sitting out</div>' : ''}
         ${timer}
@@ -393,6 +400,7 @@ function renderTournament() {
 
   const yourPlace = t.you && t.you.place;
   $('#facts').innerHTML = `
+    ${t.aiLabel ? `<dt>AI players</dt><dd>${esc(t.aiLabel)}</dd>` : ''}
     <dt>Level</dt><dd>${t.level}</dd>
     <dt>Blinds</dt><dd>${fmt(t.sb)}/${fmt(t.bb)}${t.ante ? ` ante ${fmt(t.ante)}` : ''}</dd>
     <dt>Next level</dt><dd data-deadline="${t.state === 'running' ? t.levelEndsAt : ''}">${t.state === 'running' ? clockText(t.levelEndsAt - now()) : 'Over'}</dd>

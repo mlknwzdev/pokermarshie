@@ -2,7 +2,7 @@
  * Component:    PokerMarshie web service
  * File:         src/http/routes.js   (server: /opt/pokermarshie/src/http/routes.js)
  * Purpose:      The JSON API and the live stream endpoint.
- * Version:      1.0.1
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  GET  /api/me, /api/lobby, /api/stream
@@ -12,7 +12,8 @@
  *               Session creation has its own per-IP limit and a global cap.
  *               Errors are plain messages for players; internal details go to the log only.
  * Dependencies: ./util.js, ./ratelimit.js
- * Change log:   1.0.1 2026-12-18 full session table: validate the name first, then evict the longest-idle
+ * Change log:   1.1.0 2026-12-18 client key passed to registration (Pro seats per client); user id on streams (PKG-005a)
+ *               1.0.1 2026-12-18 full session table: validate the name first, then evict the longest-idle
  *               player not in a game (PKG-001 review N3, L-b)
  *               1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
  * Architecture: Called by server.js for /api/*; uses Lobby and SseHub.
@@ -45,7 +46,7 @@ function createRoutes({ lobby, hub, config, log }) {
         if (refused) return sendJson(res, 429, { error: refused }, { 'Retry-After': '10' });
         const tournamentId = /^[a-f0-9]{8}$/.test(url.searchParams.get('tournament') || '') ? url.searchParams.get('tournament') : null;
         const tableId = /^[a-f0-9]{8}-t\d{1,2}$/.test(url.searchParams.get('table') || '') ? url.searchParams.get('table') : null;
-        return hub.open(req, res, { ip, token: user ? user.token : null, tournamentId, tableId });
+        return hub.open(req, res, { ip, token: user ? user.token : null, userId: user ? user.id : null, tournamentId, tableId });
       }
       if (p === '/api/me') return sendJson(res, 200, { user: user ? { name: user.name } : null, config: publicConfig, notice: hub.notice });
       if (p === '/api/lobby') return sendJson(res, 200, { tournaments: lobby.list(null) });
@@ -74,7 +75,7 @@ function createRoutes({ lobby, hub, config, log }) {
     if (m) {
       const t = lobby.get(m[1]);
       if (!t) return sendJson(res, 404, { error: 'That game no longer exists' });
-      const err = m[2] === 'register' ? lobby.register(user, m[1]) : m[2] === 'unregister' ? lobby.unregister(user, m[1]) : t.sitIn(user.id);
+      const err = m[2] === 'register' ? lobby.register(user, m[1], { clientKey: ip }) : m[2] === 'unregister' ? lobby.unregister(user, m[1]) : t.sitIn(user.id);
       if (err) return sendJson(res, 400, { error: err });
       log.info(`tournament ${m[2]}`, { userId: user.id, tournamentId: m[1] });
       return sendJson(res, 200, { ok: true });
