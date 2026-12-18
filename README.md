@@ -46,10 +46,10 @@ Environment variables (all optional):
 | `MAX_RUNNING` | 30 | Cap on running games |
 | `START_WHEN_FULL` | 0 | 1 = deal as soon as every seat is taken by humans instead of waiting for the timer |
 | `KEEP_FINISHED_MINUTES` | 15 | How long finished games stay in the lobby |
-| `TRUST_PROXY` | 0 (1 in compose) | Read the client IP and HTTPS from Caddy's headers |
-| `MAX_STREAMS_PER_IP` / `MAX_STREAMS_TOTAL` | 8 / 5000 | Open game windows per network and in total |
-| `MAX_SESSIONS` | 20000 | Player names held in memory |
-| `SESSIONS_PER_IP_PER_MINUTE` | 6 | New player names per network per minute |
+| `TRUST_PROXY` | 0 (1 in compose) | Take the client IP and HTTPS from Caddy's headers. Must be 1 behind Caddy, or every visitor shares one set of limits. Never set it when the port is reachable without Caddy. |
+| `MAX_STREAMS_PER_IP` / `MAX_STREAMS_TOTAL` | 8 / 2000 | Open game windows per client (IPv6 grouped by /64) and in total |
+| `MAX_SESSIONS` | 20000 | Player names in memory; when full, the longest-idle name not in a game is dropped |
+| `SESSIONS_PER_IP_PER_MINUTE` | 6 | New player names per client per minute |
 | `REQUESTS_PER_SECOND` | 15 | Actions and other POSTs per player per second |
 | `DRAIN_ON_SHUTDOWN` | 0 | Switch: 1 lets running games finish before a restart |
 | `DRAIN_MAX_SECONDS` | 1800 | Longest a restart waits for games |

@@ -2,7 +2,7 @@
 
 <!-- Component: PokerMarshie · File: docs/LOADTEST.md · Version: 1.0.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
 
-Run: 18 Dec 2026 ~22:45 CET, `node scripts/loadtest.js http://127.0.0.1:18080 1000 30 200`, against the PKG-002 build. Machine: 2-CPU cloud sandbox, with the load generator on the same machine (so the numbers are conservative). Server settings: 4 running bot games at the start (8 at the end), `MAX_STREAMS_PER_IP=3000`, `REQUESTS_PER_SECOND=1000`, `LOG_LEVEL=warn`.
+Run: 18 Dec 2026 ~22:07 CET, `node scripts/loadtest.js http://127.0.0.1:18080 1000 30 200`, against the PKG-002 build. Machine: 2-CPU cloud sandbox, with the load generator on the same machine (so the numbers are conservative). Server settings: 4 running bot games at the start (8 at the end), `MAX_STREAMS_PER_IP=3000`, `REQUESTS_PER_SECOND=1000`, `LOG_LEVEL=warn`.
 
 | Measure | Result |
 |---|---|

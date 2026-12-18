@@ -64,3 +64,34 @@ test('fault isolation: an error inside one game ends that game, not the process'
   assert.equal(failed.message, 'boom');
   assert.ok(t.summary(null).endReason);
 });
+
+test('L-a: a fault after a human action was accepted ends the game instead of hanging it', () => {
+  const clock = new VirtualClock();
+  const t = new Tournament({ format: 'hu', name: 'T', startsInMs: 10, clock, opts: { botThinkMs: [5000, 5001] } });
+  t.register({ id: 'u1', name: 'Rob' });
+  clock.run(() => t.state === 'running');
+  const table = t.tables[0];
+  const me = t.players.find((p) => p.id === 'u1');
+  clock.run(() => table.hand && table.hand.toAct === me.seat);
+  table._afterChange = () => { throw new Error('boom'); };
+  const err = table.humanAct('u1', { type: 'fold' });
+  assert.match(err, /stopped/);
+  assert.equal(t.state, 'failed');
+});
+
+test('L-b / L-c: name checked before eviction; a failed game still leaves one open game per format', () => {
+  const { Lobby } = require('../src/lobby');
+  const clock = new VirtualClock();
+  const lobby = new Lobby({ registrationMs: 60_000, levelMs: 180_000, actionMs: 20_000, maxBotOnlyGames: 0, maxRunning: 30, keepFinishedMs: 60_000 }, clock);
+  try {
+    assert.ok(lobby.createSession('Ann', { maxSessions: 1 }).user);
+    assert.equal(lobby.createSession('x', { maxSessions: 1 }).error.startsWith('Name must'), true);
+    assert.equal(lobby.sessionCount(), 1, 'invalid name evicted nobody');
+    assert.ok(lobby.createSession('Bea', { maxSessions: 1 }).user, 'valid name evicts the idle one');
+    assert.equal(lobby.sessionCount(), 1);
+    const nine = [...lobby.tournaments.values()].find((t) => t.f.key === 'nine');
+    nine.fail(new Error('boom'));
+    const open = [...lobby.tournaments.values()].filter((t) => t.f.key === 'nine' && t.state === 'registering');
+    assert.equal(open.length, 1, 'a new 9-max opened');
+  } finally { lobby.stop(); }
+});

@@ -2,7 +2,7 @@
  * Component:    PokerMarshie web service
  * File:         src/http/routes.js   (server: /opt/pokermarshie/src/http/routes.js)
  * Purpose:      The JSON API and the live stream endpoint.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  GET  /api/me, /api/lobby, /api/stream
@@ -12,7 +12,9 @@
  *               Session creation has its own per-IP limit and a global cap.
  *               Errors are plain messages for players; internal details go to the log only.
  * Dependencies: ./util.js, ./ratelimit.js
- * Change log:   1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
+ * Change log:   1.0.1 2026-12-18 full session table: validate the name first, then evict the longest-idle
+ *               player not in a game (PKG-001 review N3, L-b)
+ *               1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
  * Architecture: Called by server.js for /api/*; uses Lobby and SseHub.
  */
 'use strict';
@@ -60,9 +62,8 @@ function createRoutes({ lobby, hub, config, log }) {
     if (p === '/api/session') {
       if (user) return sendJson(res, 200, { user: { name: user.name } });
       if (sessionLimiter.hit(ip)) return sendJson(res, 429, { error: 'Too many new players from your network, try again in a minute' }, { 'Retry-After': '60' });
-      if (lobby.sessionCount() >= config.maxSessions) return sendJson(res, 503, { error: 'The card room is full right now, please try again later' });
-      const r = lobby.createSession(body.name);
-      if (r.error) return sendJson(res, 400, { error: r.error });
+      const r = lobby.createSession(body.name, { maxSessions: config.maxSessions });
+      if (r.error) return sendJson(res, r.status || 400, { error: r.error });
       log.info('session created', { ip, userId: r.user.id });
       return sendJson(res, 200, { user: { name: r.user.name } }, { 'Set-Cookie': sessionCookie(r.user.token, isHttps(req, config.trustProxy)) });
     }

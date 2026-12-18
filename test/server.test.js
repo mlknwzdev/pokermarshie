@@ -75,7 +75,7 @@ test('M2: new sessions limited per client IP (trusted proxy), sessions capped', 
     assert.equal((await mk('Dan', '203.0.113.2')).status, 200, 'another visitor is not blocked');
     let last;
     for (let i = 0; i < 12; i++) last = await mk(`P ${i}`, `198.51.100.${i}`);
-    assert.equal(last.status, 503, 'total cap');
+    assert.equal(last.status, 200, 'at the cap the longest-idle player not in a game makes room (N3)');
   } finally { child.kill(); }
 });
 
@@ -84,5 +84,38 @@ test('L1: JSON body must be an object', async () => {
   try {
     assert.equal((await req(base, '/api/session', json('null'))).status, 400);
     assert.equal((await req(base, '/api/session', json('[1]'))).status, 400);
+  } finally { child.kill(); }
+});
+
+test('N1: the shipped compose file trusts Caddy for client IPs', () => {
+  const fs = require('node:fs');
+  const compose = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.yml'), 'utf8');
+  assert.match(compose, /TRUST_PROXY:\s*"1"/);
+  assert.doesNotMatch(compose, /^\s*ports:/m, 'no published ports');
+});
+
+test('N1: with the shipped settings, many viewers behind Caddy each get a stream', async () => {
+  const { child, base } = await startServer({ TRUST_PROXY: '1' });
+  try {
+    const open = [];
+    for (let i = 0; i < 20; i++) open.push(await req(base, '/api/stream', { keep: true, headers: { 'X-Forwarded-For': `198.51.100.${i}` } }));
+    assert.ok(open.every((o) => o.status === 200));
+    for (const o of open) o.r.destroy();
+  } finally { child.kill(); }
+});
+
+test('N2/N3: IPv6 clients are grouped by /64', () => {
+  const { clientKey } = require('../src/clientkey');
+  assert.equal(clientKey('2001:db8:1:2:aaaa::1'), clientKey('2001:db8:1:2:bbbb:cccc:dddd:eeee'));
+  assert.notEqual(clientKey('2001:db8:1:2::1'), clientKey('2001:db8:1:3::1'));
+  assert.equal(clientKey('::ffff:203.0.113.9'), '203.0.113.9');
+  assert.equal(clientKey('203.0.113.9'), '203.0.113.9');
+});
+
+test('N3: a full session table drops the longest-idle player not in a game', async () => {
+  const { child, base } = await startServer({ TRUST_PROXY: '1', MAX_SESSIONS: '10', SESSIONS_PER_IP_PER_MINUTE: '100' });
+  try {
+    for (let i = 0; i < 10; i++) assert.equal((await req(base, '/api/session', json(JSON.stringify({ name: `Old ${i}` }), { 'X-Forwarded-For': '203.0.113.1' }))).status, 200);
+    assert.equal((await req(base, '/api/session', json(JSON.stringify({ name: 'Newcomer' }), { 'X-Forwarded-For': '203.0.113.2' }))).status, 200);
   } finally { child.kill(); }
 });

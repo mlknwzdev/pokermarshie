@@ -8,6 +8,7 @@
 #               `pokermarshie_edge` network (see deploy/Caddyfile.pokermarshie).
 #               Uses its own network name so it never touches another project's network.
 # Change log:   1.1.0 2026-12-18 TRUST_PROXY for Caddy, stop grace period for drain mode (PKG-002)
+#               1.0.1 2026-12-18 TRUST_PROXY=1: client IPs come from Caddy (review N1)
 #               1.0.0 2026-12-18 first version
 services:
   pokermarshie:
@@ -20,7 +21,7 @@ services:
         required: false
     environment:
       PORT: "8080"
-      TRUST_PROXY: "1"            # Caddy is the only client of this container
+      TRUST_PROXY: "1"            # Caddy is the only client of this container; per-player limits need the real client IP
       DRAIN_ON_SHUTDOWN: "0"      # PM switch: 1 lets running games finish on restart
       DRAIN_MAX_SECONDS: "1800"
     # must be longer than DRAIN_MAX_SECONDS, or Docker kills the container mid-drain

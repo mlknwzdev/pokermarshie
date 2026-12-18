@@ -14,7 +14,8 @@
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
- * Change log:   1.1.0 2026-12-18 cancel() for drain, fault isolation: an error in one game ends that game only (PKG-002)
+ * Change log:   1.1.0 2026-12-18 cancel() for drain; fault isolation also on the request path (L-a) (PKG-002)
+ *               1.0.2 2026-12-18 fault isolation at timer boundaries: an error ends that game only (review N4)
  *               1.0.1 2026-12-18 review fixes: bot fallback only when the action was refused (L2),
  *               deterministic tie rule for same-hand busts (L3)
  *               1.0.0 2026-12-18 first version
@@ -223,8 +224,9 @@ class Table {
     try {
       this._apply(p, action);
     } catch (e) {
-      if (!e.actionRefused) throw e;
-      return e.message;
+      if (e.actionRefused) return e.message;
+      this.t.fail(e);   // a fault after the action was accepted: end this game cleanly, never leave it hanging
+      return 'This game stopped because of an error on the server.';
     }
     p.timeouts = 0; p.sittingOut = false;
     return null;
@@ -375,6 +377,7 @@ class Tournament extends EventEmitter {
   }
 
   sitIn(playerId) {
+    if (this.state !== 'running') return 'This game is not running';
     const p = this.players.find((x) => x.id === playerId);
     if (!p) return 'Not in this tournament';
     p.sittingOut = false; p.timeouts = 0;

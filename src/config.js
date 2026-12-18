@@ -27,7 +27,8 @@ const SPEC = [
   ['KEEP_FINISHED_MINUTES', 'keepFinishedMinutes', 'int', 15, 1, 1440],
   ['TRUST_PROXY', 'trustProxy', 'bool', false],
   ['MAX_STREAMS_PER_IP', 'maxStreamsPerIp', 'int', 8, 1, 100000],
-  ['MAX_STREAMS_TOTAL', 'maxStreamsTotal', 'int', 5000, 10, 100000],
+  // ~130 KB per stream measured at the cap (PKG-001 review): 2000 stays well under the 512 MB container limit
+  ['MAX_STREAMS_TOTAL', 'maxStreamsTotal', 'int', 2000, 10, 100000],
   ['MAX_SESSIONS', 'maxSessions', 'int', 20000, 10, 1000000],
   ['SESSIONS_PER_IP_PER_MINUTE', 'sessionsPerIpPerMinute', 'int', 6, 1, 1000],
   ['REQUESTS_PER_SECOND', 'requestsPerSecond', 'int', 15, 1, 1000],

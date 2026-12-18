@@ -3,16 +3,18 @@
  * File:         src/http/util.js   (server: /opt/pokermarshie/src/http/util.js)
  * Purpose:      Shared HTTP helpers: JSON responses, security headers, body reading,
  *               cookies, same-origin check and client IP.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
- * Dependencies: none
- * Change log:   1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
+ * Dependencies: node:net, ../clientkey.js
+ * Change log:   1.0.1 2026-12-18 client keys group IPv6 by /64 (clientkey.js, from PKG-001 review N2/N3)
+ *               1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
  * Architecture: Used by routes.js, static.js, sse.js.
  */
 'use strict';
 
 const { isIP } = require('node:net');
+const { clientKey } = require('../clientkey');
 
 const SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -81,16 +83,18 @@ function isSameOrigin(req) {
 }
 
 /**
- * Client IP. Behind Caddy (trustProxy) the real client is the last X-Forwarded-For entry,
- * the one Caddy appended; earlier entries can be forged by the client and are ignored.
+ * Client key for limits. Behind Caddy (trustProxy) the real client is the last X-Forwarded-For
+ * entry, the one Caddy appended; earlier entries can be forged by the client and are ignored.
+ * IPv6 addresses are grouped by /64 (see clientkey.js).
  */
 function clientIp(req, trustProxy) {
+  let ip = req.socket.remoteAddress || 'unknown';
   if (trustProxy) {
     const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
     const last = xff[xff.length - 1];
-    if (last && isIP(last)) return last;
+    if (last && isIP(last)) ip = last;
   }
-  return req.socket.remoteAddress || 'unknown';
+  return clientKey(ip);
 }
 
 function isHttps(req, trustProxy) {

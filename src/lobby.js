@@ -12,7 +12,9 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events (PKG-002)
+ * Change log:   2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events, one open
+ *               game per format always (L-c), name validated before eviction (L-b) (PKG-002)
+ *               1.0.2 2026-12-18 evictIdleSession (review N3); failed games pruned and shown (N4)
  *               1.0.1 2026-12-18 review fix M2: name check by index, idle sessions forgotten after 2 h
  *               1.0.0 2026-12-18 first version
  * Architecture: Single instance created by server.js; holds all game state in memory.
@@ -43,18 +45,38 @@ class Lobby extends EventEmitter {
   }
 
   // ---------- sessions ----------
-  createSession(rawName) {
+  /**
+   * Create a guest session. The name is validated first; only then, if the table is full,
+   * the longest-idle session not in a live game is dropped to make room.
+   */
+  createSession(rawName, { maxSessions = Infinity } = {}) {
     const name = String(rawName || '').trim().replace(/\s+/g, ' ');
     if (!NAME_RE.test(name)) return { error: 'Name must be 2-16 letters, digits, spaces, - or _' };
     const lower = name.toLowerCase();
     if (BOT_NAMES.some((b) => b.toLowerCase() === lower) || lower.startsWith('bot')) return { error: 'That name is reserved for AI players' };
     if (this.names.has(lower)) return { error: 'That name is taken' };
+    if (this.sessions.size >= maxSessions && !this.evictIdleSession()) {
+      return { error: 'The card room is full right now, please try again later', status: 503 };
+    }
     const token = randomBytes(24).toString('hex');
     const user = { id: `u-${randomUUID().slice(0, 12)}`, name, token, createdAt: Date.now(), lastSeen: Date.now() };
     this.sessions.set(token, user);
     this.names.add(lower);
     return { user };
   }
+  /** Make room for a new player: drop the longest-idle session not in a live game. */
+  evictIdleSession() {
+    let victim = null;
+    for (const [tok, u] of this.sessions) {
+      if (this.activeEntryOf(u.id)) continue;
+      if (!victim || u.lastSeen < victim[1].lastSeen) victim = [tok, u];
+    }
+    if (!victim) return false;
+    this.sessions.delete(victim[0]);
+    this.names.delete(victim[1].name.toLowerCase());
+    return true;
+  }
+
   userByToken(token) {
     const u = token ? this.sessions.get(token) : null;
     if (u) u.lastSeen = Date.now();
@@ -75,8 +97,8 @@ class Lobby extends EventEmitter {
     const life = (event) => this.emit('tournament', { event, id: t.id, format, humans: t.humans.length });
     t.on('started', () => { life('started'); this._open(format); this.emit('update', { lobby: true }); });
     t.on('finished', () => { life('finished'); this.emit('update', { lobby: true }); });
-    t.on('cancelled', () => { life('cancelled'); this.emit('update', { lobby: true }); });
-    t.on('failed', (err) => { this.emit('tournament', { event: 'failed', id: t.id, format, humans: t.humans.length, err }); this.emit('update', { lobby: true }); });
+    t.on('cancelled', () => { life('cancelled'); this._ensureOpen(); this.emit('update', { lobby: true }); });
+    t.on('failed', (err) => { this.emit('tournament', { event: 'failed', id: t.id, format, humans: t.humans.length, err }); this._ensureOpen(); this.emit('update', { lobby: true }); });
     this.tournaments.set(t.id, t);
     this.emit('update', { lobby: true });
     return t;
@@ -121,6 +143,15 @@ class Lobby extends EventEmitter {
 
   drained() { return this.running().length === 0; }
 
+  /** Every format keeps exactly one game open for registration (unless draining). */
+  _ensureOpen() {
+    if (this.draining) return;
+    for (const key of Object.keys(FORMATS)) {
+      const open = [...this.tournaments.values()].some((t) => t.f.key === key && t.state === 'registering');
+      if (!open) this._open(key);
+    }
+  }
+
   running() { return [...this.tournaments.values()].filter((t) => t.state === 'running'); }
   botOnlyRunning() { return this.running().filter((t) => t.humans.length === 0).length; }
 
@@ -142,7 +173,7 @@ class Lobby extends EventEmitter {
     if (t.state === 'registering' && this.running().length >= this.config.maxRunning) return 'The server is at capacity, please try again shortly';
     const err = t.register(user);
     // a full Sit & Go may start early if configured; otherwise it still waits for its timer
-    if (!err && this.config.startWhenFull && t.players.length === t.f.maxPlayers) t.start();
+    if (!err && this.config.startWhenFull && t.players.length === t.f.maxPlayers) t._guard(() => t.start());
     return err;
   }
 
@@ -173,6 +204,7 @@ class Lobby extends EventEmitter {
   }
 
   _prune() {
+    this._ensureOpen();
     const keepMs = this.config.keepFinishedMs;
     for (const [id, t] of this.tournaments) {
       if (['finished', 'cancelled', 'failed'].includes(t.state) && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
