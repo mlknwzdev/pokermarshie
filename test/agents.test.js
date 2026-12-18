@@ -4,11 +4,12 @@
  * Purpose:      AI agent seats (PKG-005a): client parsing and errors, spend ledger, router limits,
  *               whole tournaments with mocked models in virtual time, prompt privacy, key secrecy,
  *               and the switch-off path.
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Dependencies: node:test, node:assert, node:fs, node:os, node:path, ./helpers.js
- * Change log:   1.1.0 2026-12-18 review round 1: Pro cap, daily stop, stop reasons, usage rules, retry-after,
+ * Change log:   1.2.0 2026-12-18 review round 2: lock re-take, midnight per-game total, cancel on close
+ *               1.1.0 2026-12-18 review round 1: Pro cap, daily stop, stop reasons, usage rules, retry-after,
  *               limits through the router, TLS refusal, prices, switch off via createApp, lock across
  *               containers, ledger read-back, deep redaction, presence per game, applied answers
  *               1.0.0 2026-12-18 first version (PKG-005a)
@@ -513,4 +514,54 @@ test('presence is per game', () => {
   req.emit('close');
   assert.equal(hub.isPresent('u1', 'aaaaaaaa'), true, 'still present for 60 s');
   hub.closeAll();
+});
+
+
+// ---------------- review round 2 regressions ----------------
+test('ledger: a taken lock is never resumed by the probe; a removed lock is re-taken', () => {
+  const dir = tmpDir();
+  const A = new SpendLedger({ dir, dailyBudgetMicros: 1e9, perGameMicros: 1e9, maxReservationMicros: 1, log: silent }).start();
+  assert.equal(A.paused, null);
+  fs.writeFileSync(path.join(dir, 'spend.lock'), 'other-container:1:B');   // B takes over (fresh heartbeat)
+  A._checkLock();
+  assert.match(A.paused, /taken/);
+  A._probe();
+  assert.match(String(A.paused), /taken/, 'probe must not resume without the lock');
+  assert.equal(A.reserve(10, 'g', 'm'), null);
+  fs.unlinkSync(path.join(dir, 'spend.lock'));                              // lock removed, nobody holds it
+  A._probe();
+  assert.equal(A.paused, null);
+  assert.ok(A.reserve(10, 'g', 'm'));
+  A.stop();
+});
+
+test('ledger: a game crossing midnight keeps its per-game total', () => {
+  const dir = tmpDir();
+  let now = Date.UTC(2026, 11, 18, 23, 59, 0);
+  const L = new SpendLedger({ dir, dailyBudgetMicros: 1e9, perGameMicros: 10_000, maxReservationMicros: 1, now: () => now, log: silent }).start();
+  assert.ok(L.reserve(6_000, 'g', 'm'));
+  L.spentToday();
+  now += 120_000;                                // next UTC day
+  L.spentToday();                                // rollover
+  L._loadDay(utcDay(now));                       // a probe-style reload of today's file
+  assert.equal(L.spentForGame('g'), 6_000);
+  assert.equal(L.reserve(6_000, 'g', 'm'), null, 'per-game cap still binds after midnight');
+  L.stop();
+});
+
+test('closing a table cancels its in-flight model call at once', async () => {
+  const clock = new VirtualClock();
+  const config = parse({ AI_AGENT_MODE: 'on', REGISTRATION_SECONDS: '5', MAX_BOT_ONLY_GAMES: '0' });
+  const transport = mockTransport(() => ({ never: true }), clock);
+  const { router, ledger } = mkRouter({ transport, maxInflight: 10 });
+  router.timeoutMs = config.agentTimeoutMs;
+  const lobby = new Lobby(config, clock, { agents: router, presence: () => true });
+  const t = [...lobby.tournaments.values()].find((x) => x.f.key === 'nine' && x.aiLevel === 'standard');
+  lobby.register({ id: 'u1', name: 'Rob' }, t.id, { clientKey: 'k' });
+  await clock.runAsync(() => router.inflight > 0);
+  assert.ok(router.inflight > 0);
+  t.cancel('test');
+  await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  assert.equal(router.inflight, 0);
+  lobby.stop(); ledger.stop();
 });

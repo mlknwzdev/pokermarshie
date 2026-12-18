@@ -15,6 +15,8 @@
 #               Live smoke test (one tiny call per model, well under one US cent, not in the ledger):
 #                 docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml run --rm \
 #                   pokermarshie node scripts/agent-smoke.js
+#               Note: `compose run` starts a second container on the state volume. Tools run that way must
+#               never open the spend ledger (the readability check and the smoke test do not).
 #               Then start with agents on:
 #                 docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml up -d
 #               Emergency stop without a restart: create AGENTS_STOP in the state volume:

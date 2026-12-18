@@ -15,7 +15,7 @@
  * Change log:   2.1.0 2026-12-18 (review fix M1: the Pro cap is enforced when a Pro game gets its first human,
  *               counting Pro games with a human still in them; Pro refused when the day's budget is spent)
  *               AI levels (PKG-005a): Standard and Pro game per format when agents are on,
- *               running-Pro cap, Pro registrations per client, reopen on finished; unchanged when off
+ *               running-Pro cap, Pro registrations per client, reopen on finished, `aiBusy` flag; unchanged when off
  *               2.0.0 2026-12-18 drain mode, per-user lobby rows, session count, lifecycle events, one open
  *               game per format always (L-c), name validated before eviction (L-b), O(1) LRU
  *               eviction capped at 60/min (review N1) (PKG-002)
@@ -166,6 +166,7 @@ class Lobby extends EventEmitter {
     if (!t) return null;
     const s = t.summary(viewerId);
     delete s.leaderboard; delete s.places;
+    if (this._proBusy(t)) s.aiBusy = true;
     return s;
   }
 
@@ -254,6 +255,12 @@ class Lobby extends EventEmitter {
     return t ? t.tables.find((x) => x.id === tableId) || null : null;
   }
 
+  /** A Pro game that cannot take its first human now because the Pro cap is reached (review N3). */
+  _proBusy(t) {
+    return t.aiLevel === 'pro' && t.state === 'registering' && !t.players.some((p) => !p.isBot)
+      && this._proWithHumans(t) >= this.config.maxProRunning;
+  }
+
   list(viewerId) {
     const order = { registering: 0, running: 1, finished: 2, cancelled: 3, failed: 3 };
     return [...this.tournaments.values()]
@@ -262,6 +269,7 @@ class Lobby extends EventEmitter {
         const s = t.summary(viewerId);
         // lobby rows are light: no per-player lists
         delete s.leaderboard; delete s.places;
+        if (this._proBusy(t)) s.aiBusy = true;
         return s;
       });
   }

@@ -2,7 +2,7 @@
  * Component:    PokerMarshie AI agents
  * File:         src/agents/ledger.js   (server: /opt/pokermarshie/src/agents/ledger.js)
  * Purpose:      Crash-safe record of API spend, with daily and per-game limits.
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Money is in micro-dollars (1 USD = 1,000,000). Before every model call the worst
@@ -16,7 +16,9 @@
  *               An exclusive lock file guards against a second writer on the same volume.
  *               The files hold no prompts, cards or names.
  * Dependencies: node:fs, node:path, node:crypto
- * Change log:   1.1.0 2026-12-18 review fixes: lock keyed by host + heartbeat, never 'same pid = stale' (M2);
+ * Change log:   1.2.0 2026-12-18 review round 2: a lost or taken lock is only cleared by taking the lock again
+ *               (N1); per-game totals kept per day so games crossing midnight keep their spend (N2)
+ *               1.1.0 2026-12-18 review fixes: lock keyed by host + heartbeat, never 'same pid = stale' (M2);
  *               strict read-back: probe lines skipped, m >= 0, one settlement per id (L2); per-game totals
  *               rebuilt on load; daily prune on day rollover (L4/L6); 80% warning (L1)
  *               1.0.0 2026-12-18 first version (PKG-005a; design v0.3.0 section 6, notes P1, P4)
@@ -50,7 +52,7 @@ class SpendLedger {
     this.maxRes = maxReservationMicros; this.now = now; this.log = log;
     this.open = new Map();      // id -> {day, micros, gameId}
     this.days = new Map();      // day -> spent micros (reserved + settled)
-    this.games = new Map();     // gameId -> spent micros (this process + recovered from today's file)
+    this.gamesByDay = new Map(); // day -> Map(gameId -> micros); a game's total is the sum over kept days
     this.paused = null;         // reason string when writes are not possible
     this.lockPath = path.join(dir, 'spend.lock');
     this._probeTimer = null;
@@ -103,14 +105,17 @@ class SpendLedger {
       fs.writeFileSync(this.lockPath, this._lockToken);
     }
     if (!this._heartbeat) {
-      this._heartbeat = setInterval(() => {
-        try {
-          if (fs.readFileSync(this.lockPath, 'utf8') !== this._lockToken) { this._pause('lock taken by another process'); return; }
-          const t = new Date(); fs.utimesSync(this.lockPath, t, t);
-        } catch (e) { this._pause(`lock lost: ${e.code || e.message}`); }
-      }, LOCK_HEARTBEAT_MS);
+      this._heartbeat = setInterval(() => this._checkLock(), LOCK_HEARTBEAT_MS);
       this._heartbeat.unref?.();
     }
+  }
+
+  /** Heartbeat: refresh our lock, or pause if it was taken or removed. */
+  _checkLock() {
+    try {
+      if (fs.readFileSync(this.lockPath, 'utf8') !== this._lockToken) { this._pause('lock taken by another process'); return; }
+      const t = new Date(); fs.utimesSync(this.lockPath, t, t);
+    } catch (e) { this._pause(`lock lost: ${e.code || e.message}`); }
   }
 
   _file(day) { return path.join(this.dir, `spend-${day}.log`); }
@@ -141,10 +146,15 @@ class SpendLedger {
     }
     this.days.set(day, total);
     // per-game totals for this day are rebuilt, never added twice (L2)
-    for (const [g, m] of games) this.games.set(g, m);
+    this.gamesByDay.set(day, games);   // replaces this day's part only; earlier days are kept
   }
 
-  _addGame(gameId, micros) { if (gameId) this.games.set(gameId, (this.games.get(gameId) || 0) + micros); }
+  _addGame(gameId, micros, day = utcDay(this.now())) {
+    if (!gameId) return;
+    if (!this.gamesByDay.has(day)) this.gamesByDay.set(day, new Map());
+    const m = this.gamesByDay.get(day);
+    m.set(gameId, (m.get(gameId) || 0) + micros);
+  }
 
   _pruneOldFiles() {
     const cutoff = utcDay(this.now() - 35 * DAY_MS);
@@ -171,7 +181,9 @@ class SpendLedger {
   /** P1: a periodic probe write clears the pause once the volume works again. */
   _probe() {
     try {
-      if (this.paused && this.paused.startsWith('ledger unavailable')) {
+      if (this.paused && !this.paused.startsWith('write failed')) {
+        // unavailable at start, lock lost or lock taken: only taking the lock again may resume (N1).
+        // A live lock held by another writer throws LOCKED here, so the ledger stays paused.
         fs.mkdirSync(this.dir, { recursive: true });
         this._takeLock();
         this._loadDay(utcDay(this.now()));
@@ -190,7 +202,9 @@ class SpendLedger {
       if (this._lastDay) {
         for (const d of [...this.days.keys()]) if (d < day && !this._hasOpen(d)) this.days.delete(d);
         try { this._pruneOldFiles(); } catch { /* best effort */ }
-        if (this.games.size > 5000) this.games.clear();
+        // keep per-game parts for today and yesterday (a Sit & Go never lasts a full day)
+        const yesterday = utcDay(this.now() - DAY_MS);
+        for (const d of [...this.gamesByDay.keys()]) if (d < yesterday) this.gamesByDay.delete(d);
       }
       this._lastDay = day;
     }
@@ -199,7 +213,11 @@ class SpendLedger {
   }
 
   _hasOpen(day) { for (const r of this.open.values()) if (r.day === day) return true; return false; }
-  spentForGame(gameId) { return this.games.get(gameId) || 0; }
+  spentForGame(gameId) {
+    let n = 0;
+    for (const m of this.gamesByDay.values()) n += m.get(gameId) || 0;
+    return n;
+  }
 
   /** Why a reservation of `micros` for `gameId` may not be made, or null. */
   refusal(micros, gameId) {
@@ -225,7 +243,7 @@ class SpendLedger {
     }
     this.open.set(id, { day, micros, gameId });
     this.days.set(day, (this.days.get(day) || 0) + micros);
-    this._addGame(gameId, micros);
+    this._addGame(gameId, micros, day);
     if (this.days.get(day) >= this.daily * 0.8 && this._warnedDay !== day) {
       this._warnedDay = day;
       if (this.log) this.log.warn('AI spend reached 80% of the daily budget', { spentUsd: +(this.days.get(day) / 1e6).toFixed(4), budgetUsd: this.daily / 1e6 });
@@ -247,7 +265,7 @@ class SpendLedger {
     }
     const delta = actualMicros - r.micros;
     this.days.set(r.day, (this.days.get(r.day) || 0) + delta);
-    this._addGame(r.gameId, delta);
+    this._addGame(r.gameId, delta, r.day);
   }
 
   /** Close a reservation without usage (timeout, error, dropped answer): it stays charged. */

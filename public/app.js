@@ -195,6 +195,7 @@ function renderLobby() {
           <p class="note">${FORMAT_NOTE[t.format]}</p>
           ${mine
             ? `<div class="row-btns"><a class="btn brass grow" href="#/t/${t.id}">Open waiting room</a><button class="btn" data-unreg="${t.id}">Leave</button></div>`
+            : t.aiBusy ? `<button class="btn" disabled>All Pro tables are busy</button>`
             : `<button class="btn brass" data-reg="${t.id}" ${myId ? 'disabled title="You are already in a game"' : ''}>Take a seat</button>`}
         </article>`;
       }).join('')}
