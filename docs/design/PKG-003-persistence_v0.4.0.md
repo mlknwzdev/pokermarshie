@@ -1,13 +1,15 @@
-# PKG-003 design: persistence (v0.3.0, design only, no code)
+# PKG-003 design: persistence (v0.4.0, design only, no code)
 
 <!--
   Component:    PokerMarshie docs
-  File:         docs/design/PKG-003-persistence_v0.3.0.md
+  File:         docs/design/PKG-003-persistence_v0.4.0.md
   Purpose:      Design and threat model for surviving crashes and restarts
-  Version:      0.3.0
+  Version:      0.4.0
   Last updated: 2026-12-18
   Author:       Claude (architect)
-  Change log:   0.3.0 2026-12-18 design review round 2 (FAIL: 4 medium): places assigned exactly as the engine
+  Change log:   0.4.0 2026-12-18 design review round 3 (FAIL: P1 medium): replay keeps settled-but-pending
+                tables 'in hand' and _onHandEnd split into decide/apply and deal (P1); lows Q1-Q9
+                0.3.0 2026-12-18 design review round 2 (FAIL: 4 medium): places assigned exactly as the engine
                 shows them (N1); saves on every state change, terminal states included (N2); role
                 deviation declared (N3, D8); guarantee is the last committed state, degraded limits (N4);
                 lows L1-L9
@@ -32,7 +34,7 @@ All game state is in memory. A planned restart can drain (PKG-002, switch `DRAIN
 1. **Never save live chip counts.** Only stacks at the end of a fully finished hand are saved. Chips in a hand that is still in progress go back to their owners, because that hand is voided.
 2. **Stacks are kept per player, as "stack at the end of my last finished hand" (`stackAtHandEnd`).** The value is updated only for the players of a hand that has just settled. Players in a hand still in progress, and players just moved to another table, keep their previous value. Because the snapshot reads only this field, never the live stack, it is chip-consistent at **any** moment. This holds even while other tables are mid-hand.
 3. **Save on every change to saved state, write asynchronously.** Triggers: registration and unregistration, game start (seating, bots, first level), every hand settlement, every `_onHandEnd` (places, moves, merges), level changes, sitting out and sitting in, the hand counter at each `startHand`, and every terminal state (finished, failed, cancelled, interrupted). The snapshot object is built synchronously at the trigger. Writes go through one serial queue per tournament and are coalesced: at most one write every 250 ms, always the newest. Terminal states are written at once and are never coalesced away.
-4. **Check chip conservation before every save and after every load.** The sum of all stacks (busted players count as 0) must equal entrants × starting stack. If it does not, the game is stopped as `failed` and flagged, and nothing is written.
+4. **Check chip conservation before every save and after every load.** The sum of all stacks (busted players count as 0) must equal entrants × starting stack. If it does not, the game is stopped as `failed` and flagged. The snapshot document is left unchanged, and only the state is written (`state = failed`), so the game is never brought back after a restart (Q2).
 5. **Isolate recovery per game.** If a snapshot fails to load or replay, only that game is marked failed. The server and the other games start normally, so there is no crash loop.
 
 ## 3. When a hand counts as finished (review M1)
@@ -40,11 +42,13 @@ All game state is in memory. A planned restart can drain (PKG-002, switch `DRAIN
 A hand counts as finished as soon as the engine has settled it (`h.finished`), not when the pause after the hand ends.
 - At `h.finished`, the table builds a **hand-end snapshot**:
   - every seat's stack, taken from the hand result (`hp.stack`);
-  - eliminations, decided with the existing rule (start stack first, then position);
+  - the bust facts of the hand (start stack and position of each busted player), no places;
   - the button seat.
 - The hand-end snapshot records the **facts** of each bust (start-of-hand stack, position in the hand), plus the settlement time and the pause length (1.6 s after a fold, 4 s after a showdown). It does **not** assign places.
 - **Places are assigned only by the engine, in `_onHandEnd`, exactly as today** (unchanged with the switch on or off). Each `_onHandEnd` triggers a save with the places it assigned, the moves and any merge. The stored places are therefore always the ones players were shown.
-- If the crash happened during a pause, recovery runs the pending `_onHandEnd` steps in the order their pauses would have ended (settlement time + pause length; ties broken by table number). That is the same order the engine would have used, so places come out as they would have without the crash. Test: two tables bust a player within one pause window, one by fold and one by showdown, then a crash at every point in between.
+- If the crash happened during a pause, recovery runs the pending `_onHandEnd` steps in the order their pauses would have ended (settlement time + pause length; ties broken by table number).
+- **Replay state (P1):** while replaying, a table with a `pendingHandEnd` counts as **in a hand (settled)** until its own step has run, exactly as it does live (phase `hand`, hand present). So no break or merge decision can run while another table still has a pending step. Tables whose hand was voided become idle **before** the replay starts.
+- To make this possible without changing behaviour, `_onHandEnd` is split into two parts: **decide/apply** (eliminations, places, moves, merge) and **deal** (start the next hands). Live play calls both, one after the other, so with the switch at 0 the behaviour is byte-for-byte the same, and a test compares the two paths. Recovery calls only decide/apply during replay, then deals after the 30 s reconnect pause. That is the same order the engine would have used, so places come out as they would have without the crash. Tests: two tables bust a player within one pause window, one by fold and one by showdown, then a crash at every point in between; the same at the merge threshold (two pending hand ends that together bring the field to 9), with a crash between them (P1).
 - So a crash during the showdown pause **completes** the hand the players have already seen. Only a hand still being played is voided. This is recommended; the PM confirms it as decision D1.
 
 ## 4. Snapshot schema (review H1, M2)
@@ -52,13 +56,13 @@ A hand counts as finished as soon as the engine has settled it (`h.finished`), n
 One JSON document per tournament, with `schemaVersion: 1`. A snapshot with an unknown schema version is not loaded, and the game is marked `interrupted` (section 6).
 
 ```
-tournament: id, name, format, state (registering|running), createdAt, startedAt,
+tournament: id, name, format, state (registering|running|finished|failed|cancelled|interrupted), createdAt, startedAt,
             opts {startingStack, levelMs, actionMs, ...}    // the game keeps its own structure across config changes
-            level, levelEndsAtMs, startsAtMs, handCounter, snapshotSeq, savedAtMs, heartbeatAtMs
+            level, levelEndsAtMs, startsAtMs, handCounter, snapshotSeq, savedAtMs
 players[]:  id, name, isBot, profile (bots), place|null, stackAtHandEnd, tableNo|null, seat|null,
             sittingOut, timeouts
 tables[]:   no, maxSeats, buttonSeat, handCount, phase (idle|waiting|closed), isFinal,
-            lastHandNo, pendingHandEnd {settledAtMs, pauseMs, busts[{playerId, startStack, position}]} | null
+            phase (idle|hand|waiting|closed; 'hand' means a hand in progress or settled but pending), lastHandNo, pendingHandEnd {settledAtMs, pauseMs, busts[{playerId, startStack, position}]} | null
 registrations (state=registering): the human players[] entries
 lobby (one row, see section 5): per-format name counters
 ```
@@ -85,20 +89,23 @@ For each stored tournament, inside its own guard:
 ## 6. Time during an outage (M4)
 
 Recommended (PM decision D2): **freeze the clock for the length of the outage.**
-- The service writes a heartbeat (`heartbeatAtMs`) every 10 s for each running game; it uses the same coalesced queue. The downtime is "now − last committed heartbeat or save time". All absolute times in a recovered game (level end, registration start) are shifted forward by that downtime. The shifted timers start after the 30 s reconnect pause, so the pause does not eat into a level (L3). No blind level is lost and no registration timer fires early.
+- The service updates a single server-wide heartbeat row every 10 s (one small UPDATE, not a snapshot write) (Q7). The downtime is "now − the later of the last committed heartbeat and the game's last save time". All absolute times in a recovered game (level end, registration start) are shifted forward by that downtime. The shifted timers start after the 30 s reconnect pause, so the pause does not eat into a level (L3). No blind level is lost and no registration timer fires early.
 - A game whose outage is longer than `RECOVERY_MAX_AGE_MINUTES` is ended as **interrupted**, and no more hands are dealt.
-- Places already decided stand. The remaining players take the remaining places in chip-count order, shown as "interrupted, ranked by chips". Equal stacks share the place (L8).
+- Any pending hand ends are applied first, so their busts get their real places (Q9). Places already decided stand. The remaining players take the remaining places in chip-count order, shown as "interrupted, ranked by chips". Equal stacks share the place (L8).
 - No payout is involved, because these are play chips only.
 
 ## 7. Writes, hand history, database down (M6, L2, L5)
 
-- **One transaction per finished hand:** insert the hand-history row and update the snapshot, with the `snapshotSeq` check. Each tournament has one serial write queue with a capped length; on overflow, only the newest snapshot is kept, and history rows are never dropped.
+- **One transaction per write:** all pending hand-history rows plus the newest snapshot, with the `snapshotSeq` check (Q4). Each tournament has one serial write queue with a capped length; on overflow, only the newest snapshot is kept, and history rows are never dropped.
 - **Hand history** holds the hand number, table, board, results, and the action log exactly as players saw it (only cards shown at showdown). Voided hands get a row too. There is **no read path for players**; any future admin view stays internal.
 - **Single writer (L6):** the service takes a Postgres advisory lock at start-up on a dedicated connection, so there is one instance per database. A second instance refuses to start. If that connection is lost, the lock must be taken again before the next write. If it cannot be taken, writing stops and an alert is raised; `snapshotSeq` still refuses stale writes.
 - **What is guaranteed (N4):** recovery restores the **last committed** state. In normal operation that is at most 250 ms behind. While the database is down, it can be further behind.
 - **Database down** (recommended, PM decision D3):
-  - games in progress keep running from memory for up to `DEGRADED_MAX_MINUTES` (default 5). After that, no new hands are dealt and a notice explains the pause. Dealing resumes as soon as writes succeed again. A crash therefore never costs more than about 5 minutes of play.
-  - no new games start while degraded;
+  - games in progress keep running from memory for up to `DEGRADED_MAX_MINUTES` (default 5). After that, no new hands are dealt and a notice explains the pause. A crash therefore never costs more than about 5 minutes of play.
+  - while dealing is paused, **game clocks are frozen** exactly as for an outage (levels do not advance) (Q3);
+  - no new games start while degraded: a registering game whose start timer ends restarts its countdown instead (Q3);
+  - dealing resumes when the writer queue reports its first successful write after the outage. This hook exists only on the persistence path (Q3);
+  - guest-session inserts and revokes go through the same bounded queue; revokes are never dropped (Q8);
   - snapshot writes retry with back-off, keeping only the newest snapshot per game;
   - pending hand-history rows are capped at 16 MB. At the cap, dealing pauses as above, so history is never dropped and memory stays bounded;
   - `/healthz` reports `persistence: degraded`, and an error is logged once a minute.
@@ -119,7 +126,7 @@ Recommended (PM decision D2): **freeze the clock for the length of the outage.**
 - **Two database roles:**
   - `pokermarshie_migrate` owns the schema and is used only by the migration runner.
   - `pokermarshie_app` has SELECT, INSERT and UPDATE on snapshots, sessions and the lobby row, INSERT and SELECT only on hand history, and no TRUNCATE.
-  - `pokermarshie_retention` has DELETE only on `hand_history`, `guest_sessions` and ended snapshots, used by the retention job (L7).
+  - `pokermarshie_retention` has no table rights at all, only EXECUTE on one SECURITY DEFINER function owned by the migration role. That function deletes only history older than the retention period, expired guest sessions, and snapshots of games ended more than 24 h ago (L7, Q5).
   - **Declared deviation from the guide (N3):** the guide says new tables are created as the application's own role. This design creates them as a separate migration role, so the running app cannot alter or drop its own tables or grant itself rights back. That is stricter than the rule, but it is a deviation, so it needs the PM's decision (D8): accept it, or update the guide. The check step verifies owner, grants and default privileges for all three roles.
 - **TLS:** not used on the internal network. This is a documented decision: app and database run on one host, on an internal-only network. If TLS is configured later, the client still refuses any fallback to plain.
 - **In-house client requirements:**
