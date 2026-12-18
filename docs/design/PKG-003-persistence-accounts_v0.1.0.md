@@ -1,6 +1,6 @@
 # PKG-003 design: persistence and player accounts (v0.1.0, design only, no code)
 
-<!-- Component: PokerMarshie · File: docs/design/PKG-003-persistence-accounts_v0.1.0.md · Version: 0.1.0 · Last updated: 2026-12-19 · Author: Claude (architect) -->
+<!-- Component: PokerMarshie · File: docs/design/PKG-003-persistence-accounts_v0.1.0.md · Version: 0.1.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
 
 Status: proposal for the PM. Touches auth and adds a database, so the build packages need the money-and-security review and the PM's approval of the migrations.
 
