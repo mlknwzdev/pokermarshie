@@ -2,14 +2,15 @@
  * Component:    PokerMarshie web client
  * File:         public/app.js   (server: /opt/pokermarshie/public/app.js)
  * Purpose:      Lobby, waiting room and live poker table in the browser.
- * Version:      1.0.0
+ * Version:      1.0.1
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Plain JavaScript, no framework. Routes: #/ lobby, #/t/<id> a tournament
  *               (waiting room, then its table), #/t/<id>/<tableId> a specific table of
  *               an 18-player event. One Server-Sent Events stream feeds all live data.
  * Dependencies: browser APIs only
- * Change log:   1.0.0 2026-12-18 first version
+ * Change log:   1.0.1 2026-12-18 reconnect the live stream with back-off after it is refused or lost (review N1)
+ *               1.0.0 2026-12-18 first version
  */
 'use strict';
 
@@ -69,6 +70,16 @@ function openStream() {
   if (S.route.tableId) q.set('table', S.route.tableId);
   const es = new EventSource(`/api/stream?${q}`);
   S.es = es;
+  es.onopen = () => { S.retry = 0; };
+  es.onerror = () => {
+    // the browser retries a dropped stream itself; a refused one (e.g. 429) is closed for good, so retry here
+    if (es.readyState !== EventSource.CLOSED || S.es !== es) return;
+    S.retry = Math.min((S.retry || 0) + 1, 6);
+    const wait = Math.min(30, 2 ** S.retry) * 1000;
+    toast(`Connection lost. Reconnecting in ${wait / 1000} s…`);
+    clearTimeout(S.retryTimer);
+    S.retryTimer = setTimeout(() => { if (S.es === es) openStream(); }, wait);
+  };
   es.addEventListener('lobby', (e) => {
     const d = JSON.parse(e.data);
     S.offset = d.serverNow - Date.now();
@@ -315,6 +326,13 @@ function renderTournament() {
   const app = $('#app');
   const t = S.tournament;
   if (!t) { app.innerHTML = `<section class="lobby"><p class="empty">Loading the game…</p></section>`; return; }
+
+  if (t.state === 'failed') {
+    app.innerHTML = `<section class="lobby waiting"><h1>${esc(t.name)}</h1>
+      <p class="lede centered">${esc(t.endReason || 'This game was stopped.')}</p>
+      <p><a class="btn brass" href="#/">Back to the lobby</a></p></section>`;
+    return;
+  }
 
   if (t.state === 'registering') {
     const mine = t.you && t.you.registered;

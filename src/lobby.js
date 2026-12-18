@@ -4,7 +4,7 @@
  * Purpose:      Keeps one open Sit & Go per format registering at all times, tracks
  *               players' sessions, enforces one active tournament per player and
  *               prunes finished tournaments.
- * Version:      1.0.1
+ * Version:      1.0.2
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  When a Sit & Go starts, a fresh one of the same format opens. If its
@@ -12,7 +12,8 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   1.0.1 2026-12-18 review fix M2: name check by index, idle sessions forgotten after 2 h
+ * Change log:   1.0.2 2026-12-18 evictIdleSession (review N3); failed games pruned and shown (N4)
+ *               1.0.1 2026-12-18 review fix M2: name check by index, idle sessions forgotten after 2 h
  *               1.0.0 2026-12-18 first version
  * Architecture: Single instance created by server.js; holds all game state in memory.
  */
@@ -53,6 +54,19 @@ class Lobby extends EventEmitter {
     this.names.add(lower);
     return { user };
   }
+  /** Make room for a new player: drop the longest-idle session not in a live game. */
+  evictIdleSession() {
+    let victim = null;
+    for (const [tok, u] of this.sessions) {
+      if (this.activeEntryOf(u.id)) continue;
+      if (!victim || u.lastSeen < victim[1].lastSeen) victim = [tok, u];
+    }
+    if (!victim) return false;
+    this.sessions.delete(victim[0]);
+    this.names.delete(victim[1].name.toLowerCase());
+    return true;
+  }
+
   userByToken(token) {
     const u = token ? this.sessions.get(token) : null;
     if (u) u.lastSeen = Date.now();
@@ -71,6 +85,7 @@ class Lobby extends EventEmitter {
     t.on('update', (e) => this.emit('update', e));
     t.on('started', () => { this._open(format); this.emit('update', { lobby: true }); });
     t.on('finished', () => this.emit('update', { lobby: true }));
+    t.on('failed', (err) => { console.error(`tournament ${t.id} failed`, err); this.emit('update', { lobby: true }); });
     this.tournaments.set(t.id, t);
     this.emit('update', { lobby: true });
     return t;
@@ -81,7 +96,7 @@ class Lobby extends EventEmitter {
 
   activeEntryOf(userId) {
     for (const t of this.tournaments.values()) {
-      if (t.state === 'finished') continue;
+      if (t.state !== 'registering' && t.state !== 'running') continue;
       const p = t.players.find((x) => x.id === userId);
       if (p && p.place == null) return t;
     }
@@ -130,7 +145,7 @@ class Lobby extends EventEmitter {
   _prune() {
     const keepMs = this.config.keepFinishedMs;
     for (const [id, t] of this.tournaments) {
-      if (t.state === 'finished' && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
+      if ((t.state === 'finished' || t.state === 'failed') && this.clock.now() - t.finishedAt > keepMs) this.tournaments.delete(id);
     }
     // forget sessions idle for 2 h that are not in a live tournament
     const cutoff = Date.now() - 2 * 3600_000;

@@ -132,3 +132,13 @@ test('L2: a bot action refused by the engine falls back; a fault after acting is
   assert.equal(h.bySeat.get(seat).folded, true, 'refused check became a fold');
   t.stop();
 });
+
+test('N4: an error at a timer boundary ends that game only', () => {
+  const clock = new VirtualClock();
+  const t = new Tournament({ format: 'six', name: 'T', startsInMs: 10, clock });
+  clock.run(() => t.state === 'running');
+  t.tables[0]._afterChange = () => { throw new Error('boom'); };
+  clock.run(() => t.state !== 'running', 1000);
+  assert.equal(t.state, 'failed');
+  assert.ok(t.summary(null).endReason);
+});

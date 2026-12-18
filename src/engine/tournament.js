@@ -4,7 +4,7 @@
  * Purpose:      Sit & Go tournaments: registration with a start timer, AI fill of empty
  *               seats, random seating, blind levels, turn timers, eliminations, table
  *               balancing, final-table merge and finishing places.
- * Version:      1.0.1
+ * Version:      1.0.2
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Formats follow PokerStars Sit & Go: Heads-Up (2), 6-Max (6), 9-Max (9)
@@ -14,7 +14,8 @@
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
- * Change log:   1.0.1 2026-12-18 review fixes: bot fallback only when the action was refused (L2),
+ * Change log:   1.0.2 2026-12-18 fault isolation at timer boundaries: an error ends that game only (review N4)
+ *               1.0.1 2026-12-18 review fixes: bot fallback only when the action was refused (L2),
  *               deterministic tie rule for same-hand busts (L3)
  *               1.0.0 2026-12-18 first version
  * Architecture: Created and owned by lobby.js; drives Hand (hand.js) and bot.js;
@@ -99,7 +100,13 @@ class Table {
   }
 
   _clearTimer() { if (this.timer) { this.clock.clearTimeout(this.timer); this.timer = null; } this.turnEndsAt = null; }
-  _later(ms, fn) { this._clearTimer(); this.timer = this.clock.setTimeout(() => { this.timer = null; fn(); }, ms); }
+  _later(ms, fn) {
+    this._clearTimer();
+    this.timer = this.clock.setTimeout(() => {
+      this.timer = null;
+      try { fn(); } catch (err) { this.t.fail(err); }   // one broken game must not take the server down
+    }, ms);
+  }
 
   canStart() { return this.phase === 'idle' && this.players.filter((p) => p.stack > 0).length >= 2; }
 
@@ -288,9 +295,11 @@ class Tournament extends EventEmitter {
     this.finishedAt = null;
     this.places = [];          // {place, id, name, isBot}
     this.botOnlyAllowed = botOnlyAllowed;
-    this._startTimer = clock.setTimeout(() => this._onTimer(), startsInMs);
+    this._startTimer = clock.setTimeout(() => this._guard(() => this._onTimer()), startsInMs);
     this._levelTimer = null;
   }
+
+  _guard(fn) { try { fn(); } catch (err) { this.fail(err); } }
 
   get blinds() { return BLINDS[Math.min(this.level, BLINDS.length - 1)]; }
   get humans() { return this.players.filter((p) => !p.isBot); }
@@ -319,7 +328,7 @@ class Tournament extends EventEmitter {
     if (this.humans.length === 0 && !this.botOnlyAllowed(this)) {
       // nobody took a seat and the server is not running more bot-only games: restart the countdown
       this.startsAt = this.clock.now() + this.registrationMs;
-      this._startTimer = this.clock.setTimeout(() => this._onTimer(), this.registrationMs);
+      this._startTimer = this.clock.setTimeout(() => this._guard(() => this._onTimer()), this.registrationMs);
       this.emit('update', { tournamentId: this.id });
       return;
     }
@@ -354,11 +363,11 @@ class Tournament extends EventEmitter {
 
   _scheduleLevel() {
     this.levelEndsAt = this.clock.now() + this.opts.levelMs;
-    this._levelTimer = this.clock.setTimeout(() => {
+    this._levelTimer = this.clock.setTimeout(() => this._guard(() => {
       this.level++;
       this._scheduleLevel();
       this.emit('update', { tournamentId: this.id });
-    }, this.opts.levelMs);
+    }), this.opts.levelMs);
   }
 
   tableOf(playerId) {
@@ -459,7 +468,19 @@ class Tournament extends EventEmitter {
     this.emit('update', { tournamentId: this.id });
   }
 
-  /** Cancel (server shutdown or tests). */
+  /** An unexpected error inside this game: stop it, keep the rest of the server running. */
+  fail(err) {
+    if (this.state === 'failed') return;
+    this.stop();
+    this.state = 'failed';
+    this.endReason = 'This game stopped because of an error on the server. We are sorry for the interruption.';
+    this.failure = err;
+    this.finishedAt = this.clock.now();
+    this.emit('failed', err);
+    this.emit('update', { tournamentId: this.id });
+  }
+
+  /** Cancel timers (server shutdown or tests). */
   stop() {
     if (this._startTimer) this.clock.clearTimeout(this._startTimer);
     if (this._levelTimer) this.clock.clearTimeout(this._levelTimer);
@@ -483,7 +504,7 @@ class Tournament extends EventEmitter {
       places: this.places.map((x) => ({ place: x.place, name: x.name, isBot: x.isBot, isYou: x.id === viewerId, pct: this.f.payouts[x.place - 1] || 0 })),
       leaderboard: this.remaining.slice().sort((a, b) => b.stack - a.stack).map((p) => ({ name: p.name, stack: p.stack, isBot: p.isBot, isYou: p.id === viewerId, tableNo: this.tables.find((t) => t.id === p.tableId)?.no })),
       you: me ? { registered: true, place: me.place, stack: me.stack, tableId: me.place == null ? me.tableId || null : null, sittingOut: !!me.sittingOut } : null,
-      finishedAt: this.finishedAt,
+      finishedAt: this.finishedAt, endReason: this.endReason || null,
     };
   }
 }

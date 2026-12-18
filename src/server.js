@@ -2,7 +2,7 @@
  * Component:    PokerMarshie web service
  * File:         src/server.js   (server: /opt/pokermarshie/src/server.js)
  * Purpose:      HTTP API, live updates (Server-Sent Events) and static web client.
- * Version:      1.0.1
+ * Version:      1.0.2
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Standard library only (node:http). Sessions are an HttpOnly, SameSite=Strict
@@ -15,10 +15,13 @@
  *               PORT (8080), REGISTRATION_SECONDS (60), LEVEL_SECONDS (180),
  *               ACTION_SECONDS (20), MAX_BOT_ONLY_GAMES (1), MAX_RUNNING (30),
  *               START_WHEN_FULL (0), KEEP_FINISHED_MINUTES (15), TRUST_PROXY (0),
- *               MAX_STREAMS_PER_IP (8), MAX_STREAMS_TOTAL (5000), MAX_SESSIONS (20000),
+ *               MAX_STREAMS_PER_IP (8), MAX_STREAMS_TOTAL (2000), MAX_SESSIONS (20000),
  *               SESSIONS_PER_IP_PER_MINUTE (6)
- * Dependencies: node:http, node:fs, node:path, node:net, ./lobby.js
- * Change log:   1.0.1 2026-12-18 review fixes: no crash on malformed paths (H1), stream caps (M1),
+ * Dependencies: node:http, node:fs, node:path, node:net, ./lobby.js, ./clientkey.js
+ * Change log:   1.0.2 2026-12-18 review round 2: IPv6 clients grouped by /64 (N2, N3), total stream cap 2000
+ *               measured against the 512 MB container limit (N2), full session table evicts the
+ *               longest-idle session not in a game instead of refusing everyone (N3)
+ *               1.0.1 2026-12-18 review fixes: no crash on malformed paths (H1), stream caps (M1),
  *               session cap, per-IP sign-up limit and trusted client IP (M2), JSON object bodies (L1)
  *               1.0.0 2026-12-18 first version
  * Architecture: Entry point. Browser <-> Caddy (TLS) <-> this service (container, no published port).
@@ -30,6 +33,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { isIP } = require('node:net');
 const { Lobby } = require('./lobby');
+const { clientKey } = require('./clientkey');
 
 const num = (v, d) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
 const env = process.env;
@@ -44,19 +48,24 @@ const config = {
   keepFinishedMs: num(env.KEEP_FINISHED_MINUTES, 15) * 60_000,
   trustProxy: env.TRUST_PROXY === '1',
   maxStreamsPerIp: num(env.MAX_STREAMS_PER_IP, 8),
-  maxStreamsTotal: num(env.MAX_STREAMS_TOTAL, 5000),
+  // ~100 KB per stream measured (review N2): 2000 keeps the process well under the 512 MB container limit
+  maxStreamsTotal: num(env.MAX_STREAMS_TOTAL, 2000),
   maxSessions: num(env.MAX_SESSIONS, 20000),
   sessionsPerIpPerMinute: num(env.SESSIONS_PER_IP_PER_MINUTE, 6),
 };
 
-/** Client IP. Behind Caddy the real client is the last X-Forwarded-For entry (the one Caddy appended). */
+/**
+ * Client key for limits. Behind Caddy (TRUST_PROXY=1) the real client is the last X-Forwarded-For
+ * entry, the one Caddy appended; IPv6 is grouped by /64 (see clientkey.js).
+ */
 function clientIp(req) {
+  let ip = req.socket.remoteAddress || 'unknown';
   if (config.trustProxy) {
     const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
     const last = xff[xff.length - 1];
-    if (last && isIP(last)) return last;
+    if (last && isIP(last)) ip = last;
   }
-  return req.socket.remoteAddress || 'unknown';
+  return clientKey(ip);
 }
 
 const clock = { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (h) => clearTimeout(h) };
@@ -213,7 +222,9 @@ async function api(req, res, url) {
   if (p === '/api/session') {
     if (user) return send(res, 200, { user: { name: user.name } });
     if (sessionLimited(ip)) return send(res, 429, { error: 'Too many new players from your network, try again in a minute' }, { 'Retry-After': '60' });
-    if (lobby.sessions.size >= config.maxSessions) return send(res, 503, { error: 'The card room is full right now, please try again later' });
+    if (lobby.sessions.size >= config.maxSessions && !lobby.evictIdleSession()) {
+      return send(res, 503, { error: 'The card room is full right now, please try again later' });
+    }
     const r = lobby.createSession(body.name);
     if (r.error) return send(res, 400, { error: r.error });
     const secure = config.trustProxy && (req.headers['x-forwarded-proto'] || '') === 'https' ? '; Secure' : '';
