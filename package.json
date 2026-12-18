@@ -1,0 +1,17 @@
+{
+  "name": "pokermarshie",
+  "version": "1.0.0",
+  "description": "Texas Hold'em Sit & Go poker (2, 6, 9 and 18 players) with AI players filling empty seats",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "src/server.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "REGISTRATION_SECONDS=15 LEVEL_SECONDS=90 node src/server.js",
+    "test": "node --test test/*.test.js",
+    "secret-scan": "node scripts/secret-scan.js"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
