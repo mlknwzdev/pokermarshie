@@ -2,7 +2,7 @@
  * Component:    PokerMarshie web service
  * File:         src/http/sse.js   (server: /opt/pokermarshie/src/http/sse.js)
  * Purpose:      Live-update hub: one Server-Sent Events stream per browser tab.
- * Version:      1.0.1
+ * Version:      1.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Game events only mark a stream "dirty"; each stream is flushed on its own
@@ -13,7 +13,9 @@
  *               Seated players get their own view (their hole cards). Streams are capped
  *               per client IP and in total. Slow clients whose socket buffer fills are dropped.
  * Dependencies: ./util.js
- * Change log:   1.0.1 2026-12-18 review fixes: an urgent update re-arms a slower pending flush (L1);
+ * Change log:   1.1.0 2026-12-18 presence: which signed-in players have a live stream, or had one in the last
+ *               60 s (used only by AI agent seats, PKG-005a)
+ *               1.0.1 2026-12-18 review fixes: an urgent update re-arms a slower pending flush (L1);
  *               tournament-level events refresh the spectator cache of all its tables (L2);
  *               version maps pruned with the lobby (L5)
  *               1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
@@ -30,6 +32,8 @@ class SseHub {
   constructor({ lobby, log, maxPerIp, maxTotal }) {
     this.lobby = lobby; this.log = log; this.maxPerIp = maxPerIp; this.maxTotal = maxTotal;
     this.clients = new Set();
+    this.liveUsers = new Map();   // userId -> open streams
+    this.lastSeen = new Map();    // userId -> time the last stream closed
     this.perIp = new Map();
     this.notice = null;
     this.version = { lobby: 0, table: new Map(), tournament: new Map() };
@@ -49,14 +53,15 @@ class SseHub {
     return null;
   }
 
-  open(req, res, { ip, token, tournamentId, tableId }) {
+  open(req, res, { ip, token, userId = null, tournamentId, tableId }) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive',
       'X-Accel-Buffering': 'no', ...SECURITY_HEADERS,
     });
     res.write('retry: 2000\n\n');
-    const c = { res, ip, token, tournamentId, tableId, dirty: {}, timer: null, dead: false };
+    const c = { res, ip, token, userId, tournamentId, tableId, dirty: {}, timer: null, dead: false };
     this.clients.add(c);
+    if (userId) this.liveUsers.set(userId, (this.liveUsers.get(userId) || 0) + 1);
     this.perIp.set(ip, (this.perIp.get(ip) || 0) + 1);
     this._mark(c, { lobby: true, tournament: true, table: true }, 0);
     const ping = setInterval(() => this._write(c, ': ping\n\n'), 20_000);
@@ -66,6 +71,10 @@ class SseHub {
       clearInterval(ping);
       if (c.timer) clearTimeout(c.timer);
       this.clients.delete(c);
+      if (userId) {
+        const k = (this.liveUsers.get(userId) || 1) - 1;
+        if (k <= 0) { this.liveUsers.delete(userId); this.lastSeen.set(userId, Date.now()); } else this.liveUsers.set(userId, k);
+      }
       const n = (this.perIp.get(ip) || 1) - 1;
       if (n <= 0) this.perIp.delete(ip); else this.perIp.set(ip, n);
     };
@@ -92,6 +101,16 @@ class SseHub {
     for (const id of [...this.version.table.keys(), ...this.cache.spectator.keys()]) {
       if (!this.lobby.get(id.split('-t')[0])) { this.version.table.delete(id); this.cache.spectator.delete(id); }
     }
+  }
+
+  /** A player is present when a stream of theirs is open, or closed less than 60 s ago. */
+  isPresent(userId) {
+    if (this.liveUsers.has(userId)) return true;
+    const t = this.lastSeen.get(userId);
+    if (t === undefined) return false;
+    if (Date.now() - t < 60_000) return true;
+    this.lastSeen.delete(userId);
+    return false;
   }
 
   _bumpTable(id) { this.version.table.set(id, (this.version.table.get(id) || 0) + 1); }

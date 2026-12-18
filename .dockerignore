@@ -1,5 +1,5 @@
-# Component: PokerMarshie · File: .dockerignore · Purpose: keep tests, docs and secrets out of the image · Version: 1.0.1 · 2026-12-18 · Claude (architect)
-# Change log: 1.0.1 header added (review L4); 1.0.0 first version
+# Component: PokerMarshie · File: .dockerignore · Purpose: keep tests, docs and secrets out of the image · Version: 1.0.2 · 2026-12-18 · Claude (architect)
+# Change log: 1.0.2 secrets/ excluded (PKG-005a); 1.0.1 header added (review L4); 1.0.0 first version
 .git
 .env
 test
@@ -7,3 +7,4 @@ docs
 deploy
 scripts
 *.md
+secrets

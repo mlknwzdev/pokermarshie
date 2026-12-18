@@ -3,7 +3,7 @@
  * File:         src/server.js   (server: /opt/pokermarshie/src/server.js)
  * Purpose:      Entry point: wires configuration, lobby, HTTP routes, live streams and
  *               the process lifecycle (start, health, drain, shutdown).
- * Version:      2.0.0
+ * Version:      2.1.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Standard library only. /healthz reports internal metrics and is for the
@@ -15,7 +15,9 @@
  *                 (at most DRAIN_MAX_SECONDS), then stop.
  *               Settings: see src/config.js.
  * Dependencies: node:http, node:path, node:perf_hooks, ./config.js, ./log.js, ./lobby.js, ./http/*
- * Change log:   2.0.0 2026-12-18 bounded shutdown: connections closed after a 3 s grace (review M1);
+ * Change log:   2.1.0 2026-12-18 AI agent seats behind AI_AGENT_MODE (default off): start-up checks, key from a
+ *               secret file, spend ledger, router, presence; /healthz agent fields only when on (PKG-005a)
+ *               2.0.0 2026-12-18 bounded shutdown: connections closed after a 3 s grace (review M1);
  *               failed games logged at error level with the error (L4); includes the PKG-001 review fixes (H1 handler guard); split into modules, limits, structured logs, drain mode (PKG-002)
  *               1.0.0 2026-12-18 first version
  * Architecture: Browser <-> Caddy (TLS) <-> this service (container, no published port).
@@ -32,13 +34,61 @@ const { SseHub } = require('./http/sse');
 const { createRoutes } = require('./http/routes');
 const { createStatic } = require('./http/static');
 const { sendJson } = require('./http/util');
+const fs = require('node:fs');
+const { SpendLedger } = require('./agents/ledger');
+const { ClaudeClient } = require('./agents/claude');
+const { AgentRouter } = require('./agents/router');
+
+class StartupError extends Error {}
+
+/** Standard level = Claude Haiku 5.5, Pro level = Claude Sonnet 5.5 (design v0.3.0 section 1). */
+const MODELS = Object.freeze({ haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-5' });
+
+/**
+ * Build the agent subsystem (AI_AGENT_MODE=on only). The API key is read here from the secret file
+ * and handed straight to the client; it never enters `config`, the log or any response.
+ * Tests may inject {agentKey, agentTransport} through code only (never through the environment).
+ */
+function createAgents(config, log, { agentKey, agentTransport, now } = {}) {
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new StartupError('NODE_TLS_REJECT_UNAUTHORIZED=0 is not allowed with AI agents');
+  let key = agentKey;
+  if (!key) {
+    try { key = fs.readFileSync(config.agentKeyFile, 'utf8').trim(); } catch { key = ''; }
+  }
+  if (!key) throw new StartupError(`AI_AGENT_MODE=on needs the API key file (${config.agentKeyFile})`);
+  const prices = {
+    haiku: { in: config.agentPriceHaikuIn, out: config.agentPriceHaikuOut },
+    sonnet: { in: config.agentPriceSonnetIn, out: config.agentPriceSonnetOut },
+  };
+  const daily = Math.round(config.agentDailyBudgetUsd * 1e6);
+  const ledger = new SpendLedger({
+    dir: config.agentStateDir, dailyBudgetMicros: daily,
+    perGameMicros: Math.round((daily * config.agentGameBudgetPercent) / 100),
+    // charged for an unreadable ledger line: the largest request we could ever send, at the highest price
+    maxReservationMicros: Math.ceil(64 * 1024 * Math.max(prices.haiku.in, prices.sonnet.in) + 300 * Math.max(prices.haiku.out, prices.sonnet.out)),
+    now, log,
+  }).start();
+  const client = new ClaudeClient({ apiKey: key, ...(agentTransport ? { transport: agentTransport } : {}) });
+  key = null;
+  return new AgentRouter({
+    client, ledger, prices, log, now,
+    // fixed in code, so a model can never be charged at another model's price
+    models: MODELS,
+    timeoutMs: config.agentTimeoutMs, maxInflight: config.agentMaxInflight,
+    stopFile: path.join(config.agentStateDir, 'AGENTS_STOP'),
+  });
+}
 
 const SHUTDOWN_GRACE_MS = 3000;
 
-function createApp(config, log, { clock } = {}) {
+function createApp(config, log, { clock, agentKey, agentTransport } = {}) {
   const realClock = clock || { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (h) => clearTimeout(h) };
-  const lobby = new Lobby(config, realClock);
-  const hub = new SseHub({ lobby, log, maxPerIp: config.maxStreamsPerIp, maxTotal: config.maxStreamsTotal });
+  const agents = config.aiAgentMode === 'on' ? createAgents(config, log, { agentKey, agentTransport }) : null;
+  let hub = null;
+  const lobby = agents
+    ? new Lobby(config, realClock, { agents, presence: (id) => (hub ? hub.isPresent(id) : false) })
+    : new Lobby(config, realClock);
+  hub = new SseHub({ lobby, log, maxPerIp: config.maxStreamsPerIp, maxTotal: config.maxStreamsTotal });
   const routes = createRoutes({ lobby, hub, config, log });
   const serveStatic = createStatic(path.join(__dirname, '..', 'public'));
   const loopDelay = monitorEventLoopDelay({ resolution: 20 });
@@ -71,6 +121,7 @@ function createApp(config, log, { clock } = {}) {
         streams: hub.size, sessions: lobby.sessionCount(), tournaments: lobby.tournaments.size, running: lobby.running().length,
         rssMb: Math.round(mem.rss / 1048576), heapMb: Math.round(mem.heapUsed / 1048576),
         eventLoopP99Ms: Math.round(loopDelay.percentile(99) / 1e6),
+        ...(agents ? { agents: agents.status() } : {}),
       });
     }
     if (url.pathname.startsWith('/api/')) return routes(req, res, url);
@@ -96,6 +147,7 @@ function createApp(config, log, { clock } = {}) {
       log.info(lobby.drained() ? 'drain complete' : 'drain time limit reached', { running: lobby.running().length });
     }
     lobby.stop();
+    if (agents) agents.ledger.stop();
     hub.closeAll();
     loopDelay.disable();
     // Stop accepting, close idle keep-alive sockets, then give in-flight requests a short grace
@@ -110,7 +162,7 @@ function createApp(config, log, { clock } = {}) {
     });
   }
 
-  return { server, lobby, hub, stop };
+  return { server, lobby, hub, stop, agents };
 }
 
 function main() {
@@ -120,7 +172,11 @@ function main() {
     throw e;
   }
   const log = createLogger({ level: config.logLevel });
-  const app = createApp(config, log);
+  let app;
+  try { app = createApp(config, log); } catch (e) {
+    if (e instanceof StartupError) { log.error('cannot start', { reason: e.message }); process.exit(78); }
+    throw e;
+  }
   app.server.listen(config.port, () => log.info('listening', { port: config.port, config }));
 
   let stopping = false;
@@ -141,4 +197,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { createApp };
+module.exports = { createApp, StartupError };

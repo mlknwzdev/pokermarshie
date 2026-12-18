@@ -1,0 +1,22 @@
+# Component:    PokerMarshie deploy
+# File:         deploy/docker-compose.agents.yml
+# Purpose:      Turn on Claude AI levels: mounts the API key as a secret file. PM decision (API spend).
+# Version:      1.0.0
+# Last updated: 2026-12-18
+# Author:       Claude (architect)
+# Description:  Put the key in /opt/pokermarshie/secrets/anthropic_api_key (mode 600, owned by the deploy
+#               user; never committed; .gitignore covers secrets/). Then:
+#               docker compose -f docker-compose.yml -f deploy/docker-compose.agents.yml up -d
+#               Emergency stop without a restart: create AGENTS_STOP in the state volume:
+#               docker compose exec pokermarshie touch /var/lib/pokermarshie/AGENTS_STOP
+# Change log:   1.0.0 2026-12-18 first version (PKG-005a)
+services:
+  pokermarshie:
+    environment:
+      AI_AGENT_MODE: "on"
+    secrets:
+      - anthropic_api_key
+
+secrets:
+  anthropic_api_key:
+    file: ./secrets/anthropic_api_key
