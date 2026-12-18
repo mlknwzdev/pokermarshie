@@ -2,17 +2,18 @@
  * Component:    PokerMarshie web service
  * File:         src/http/routes.js   (server: /opt/pokermarshie/src/http/routes.js)
  * Purpose:      The JSON API and the live stream endpoint.
- * Version:      1.1.0
+ * Version:      1.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  GET  /api/me, /api/lobby, /api/stream
- *               POST /api/session, /api/tournaments/:id/(register|unregister|sitin),
+ *               POST /api/session, /api/tournaments/:id/(register|unregister|sitin|autopilot),
  *                    /api/tables/:id/action
  *               Every POST: same origin, JSON body (max 4 KiB), per-user/IP rate limit.
  *               Session creation has its own per-IP limit and a global cap.
  *               Errors are plain messages for players; internal details go to the log only.
  * Dependencies: ./util.js, ./ratelimit.js
- * Change log:   1.1.0 2026-12-18 client key passed to registration (Pro seats per client); user id on streams (PKG-005a)
+ * Change log:   1.2.0 2026-12-18 POST /api/tournaments/:id/autopilot {model: haiku|sonnet|off} (PKG-005b)
+ *               1.1.0 2026-12-18 client key passed to registration (Pro seats per client); user id on streams (PKG-005a)
  *               1.0.1 2026-12-18 full session table: validate the name first, then evict the longest-idle
  *               player not in a game (PKG-001 review N3, L-b)
  *               1.0.0 2026-12-18 first version (PKG-002, moved out of server.js)
@@ -71,7 +72,18 @@ function createRoutes({ lobby, hub, config, log }) {
 
     if (!user) return sendJson(res, 401, { error: 'Pick a name first' });
 
-    let m = new RegExp(`^/api/tournaments/${T_ID}/(register|unregister|sitin)$`).exec(p);
+    let m = new RegExp(`^/api/tournaments/${T_ID}/autopilot$`).exec(p);
+    if (m) {
+      const t = lobby.get(m[1]);
+      if (!t) return sendJson(res, 404, { error: 'That game no longer exists' });
+      const model = typeof body.model === 'string' ? body.model : '';
+      const err = t.setAutopilot(user.id, model, { clientKey: ip });
+      if (err) return sendJson(res, 400, { error: err });
+      log.info('autopilot changed', { userId: user.id, tournamentId: m[1], model });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    m = new RegExp(`^/api/tournaments/${T_ID}/(register|unregister|sitin)$`).exec(p);
     if (m) {
       const t = lobby.get(m[1]);
       if (!t) return sendJson(res, 404, { error: 'That game no longer exists' });

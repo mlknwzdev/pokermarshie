@@ -4,7 +4,7 @@
  * Purpose:      Keeps one open Sit & Go per format registering at all times, tracks
  *               players' sessions, enforces one active tournament per player and
  *               prunes finished tournaments.
- * Version:      2.1.0
+ * Version:      2.2.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  When a Sit & Go starts, a fresh one of the same format opens. If its
@@ -12,7 +12,9 @@
  *               MAX_BOT_ONLY_GAMES bot-only games are running; otherwise its countdown
  *               restarts (keeps CPU bounded while still giving the lobby live tables).
  * Dependencies: node:events, node:crypto, ./engine/tournament.js
- * Change log:   2.1.0 2026-12-18 (review fix M1: the Pro cap is enforced when a Pro game gets its first human,
+ * Change log:   2.2.0 2026-12-18 autopilot daily quotas per player and per client, passed to games when
+ *               AI_AUTOPILOT=on (PKG-005b)
+ *               2.1.0 2026-12-18 (review fix M1: the Pro cap is enforced when a Pro game gets its first human,
  *               counting Pro games with a human still in them; Pro refused when the day's budget is spent)
  *               AI levels (PKG-005a): Standard and Pro game per format when agents are on,
  *               running-Pro cap, Pro registrations per client, reopen on finished, `aiBusy` flag; unchanged when off
@@ -46,6 +48,7 @@ class Lobby extends EventEmitter {
     this.agents = agentOpts.agents || null;
     this.presence = agentOpts.presence || (() => false);
     this.levels = this.agents ? ['standard', 'pro'] : [null];
+    this.autopilotQuota = this.agents && config.aiAutopilot === 'on' ? this._makeQuota() : null;
     this.tournaments = new Map();
     this.sessions = new Map();   // token -> user
     this.draining = false;
@@ -114,6 +117,30 @@ class Lobby extends EventEmitter {
   }
 
   // ---------- tournaments ----------
+  /** Autopilot decisions per UTC day, per player and per client (in memory; spend itself is capped by the ledger). */
+  _makeQuota() {
+    const counts = new Map();
+    let day = null;
+    const roll = () => { const d = new Date().toISOString().slice(0, 10); if (d !== day) { day = d; counts.clear(); } };
+    const used = (k) => counts.get(k) || 0;
+    const cfg = this.config;
+    return {
+      available: (p, clientKey) => {
+        roll();
+        const ck = clientKey || (p.autopilot && p.autopilot.clientKey);
+        return used(`p:${p.id}`) < cfg.autopilotPerPlayer && (!ck || used(`c:${ck}`) < cfg.autopilotPerClient);
+      },
+      take: (p) => {
+        roll();
+        const ck = p.autopilot && p.autopilot.clientKey;
+        if (used(`p:${p.id}`) >= cfg.autopilotPerPlayer || (ck && used(`c:${ck}`) >= cfg.autopilotPerClient)) return false;
+        counts.set(`p:${p.id}`, used(`p:${p.id}`) + 1);
+        if (ck) counts.set(`c:${ck}`, used(`c:${ck}`) + 1);
+        return true;
+      },
+    };
+  }
+
   /** Pro games that can spend: registering or running with a human still in them. */
   _proWithHumans(except) {
     let n = 0;
@@ -137,6 +164,7 @@ class Lobby extends EventEmitter {
       ...(level ? {
         agents: this.agents, agentTier: level === 'pro' ? 'sonnet' : 'haiku',
         agentTimeoutMs: this.config.agentTimeoutMs, presence: this.presence,
+        ...(this.autopilotQuota ? { autopilotQuota: this.autopilotQuota } : {}),
       } : {}),
     });
     if (level) t.aiLevel = level;

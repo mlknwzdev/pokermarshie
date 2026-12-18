@@ -4,7 +4,7 @@
  * Purpose:      Sit & Go tournaments: registration with a start timer, AI fill of empty
  *               seats, random seating, blind levels, turn timers, eliminations, table
  *               balancing, final-table merge and finishing places.
- * Version:      1.2.0
+ * Version:      1.3.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Formats follow PokerStars Sit & Go: Heads-Up (2), 6-Max (6), 9-Max (9)
@@ -14,7 +14,9 @@
  *               tournaments in virtual time.
  *               Play chips only: there is no buy-in, wallet or real-money prize.
  * Dependencies: node:events, node:crypto, ./hand.js, ./bot.js, ./cards.js
- * Change log:   1.2.0 2026-12-18 (review fixes: in-flight call cancelled on close; labels include presence;
+ * Change log:   1.3.0 2026-12-18 autopilot for a player's own seat (PKG-005b): shared model-turn routine,
+ *               autopilot epoch in the stale check, owner presence, daily quotas, AI badge; unused when off
+ *               1.2.0 2026-12-18 (review fixes: in-flight call cancelled on close; labels include presence;
  *               applied answers counted; presence per tournament) AI agent seats (PKG-005a): model decisions with settle-once inside the game
  *               guard, stale check, think-time masking, presence gate, live labels; unused when off
  *               1.1.0 2026-12-18 cancel() for drain; fault isolation also on the request path (L-a) (PKG-002)
@@ -157,6 +159,7 @@ class Table {
       const [a, b] = this.t.opts.botThinkMs;
       this._later(a + randomInt(Math.max(1, b - a)), () => this._botAct(p));
     } else {
+      if (p.autopilot && this.t.agents && this._autopilotTurn(p)) return;   // only when AI_AUTOPILOT=on
       const ms = p.sittingOut ? this.t.opts.sittingOutMs : this.t.opts.actionMs;
       this._later(ms, () => this._timeout(p));
       this.turnEndsAt = this.clock.now() + ms;
@@ -171,8 +174,33 @@ class Table {
     if (!t.agentTier || !t.humanPresent()) return false;
     const call = t.agents.begin({ gameId: t.id, tier: t.agentTier, hand: h, seat: p.seat, info: t.agentInfo() });
     if (!call) return false;
+    this._runModelTurn(p, call);
+    return true;
+  }
+
+  /**
+   * Autopilot turn for a human seat (PKG-005b). Returns false when the human turn timer must run
+   * instead (owner gone or daily quota used: autopilot switches off).
+   */
+  _autopilotTurn(p) {
+    const t = this.t, h = this.hand;
+    // returning false lets _afterChange start the normal human turn timer
+    if (!t.presence(p.id, t.id)) { t._endAutopilot(p, 'you left the table', { noReschedule: true }); return false; }
+    if (!t.autopilotQuota.take(p)) { t._endAutopilot(p, 'the daily autopilot limit is used up', { noReschedule: true }); return false; }
+    const call = t.agents.begin({ gameId: t.id, tier: p.autopilot.tier, hand: h, seat: p.seat, info: t.agentInfo() });
+    if (call) { this._runModelTurn(p, call); return true; }
+    // Claude paused (breaker, stop file, budget): the built-in strategy plays this decision
+    const [a, b] = t.opts.botThinkMs;
+    const ctx = { hand: h, seq: h.actionSeq, seat: p.seat, pid: p.id, epoch: p.autopilotEpoch || 0 };
+    this._later(a + randomInt(Math.max(1, b - a)), () => { if (this._agentFresh(ctx)) this._botAct(p); });
+    return true;
+  }
+
+  /** Shared model decision with settle-once, used by AI seats and by autopilot seats. */
+  _runModelTurn(p, call) {
+    const t = this.t, h = this.hand;
     this._pendingCall = call;
-    const ctx = { hand: h, seq: h.actionSeq, seat: p.seat, pid: p.id };
+    const ctx = { hand: h, seq: h.actionSeq, seat: p.seat, pid: p.id, epoch: p.autopilotEpoch || 0 };
     const [a, b] = t.opts.botThinkMs;
     const think = a + randomInt(Math.max(1, b - a));
     const startedAt = this.clock.now();
@@ -180,7 +208,11 @@ class Table {
     const settle = (fn) => { if (settled) return; settled = true; if (this._pendingCall === call) this._pendingCall = null; fn(); };
     // fallback a little before the request deadline, at a random point (no fixed timing tell)
     const fallbackAt = Math.max(think, t.agentTimeoutMs - 500 - randomInt(500));
-    this._later(fallbackAt, () => settle(() => { call.cancel(); t.agents.stats.fallbacks++; this._botAct(p); }));
+    this._later(fallbackAt, () => settle(() => {
+      call.cancel();
+      if (!this._agentFresh(ctx)) return;   // the turn moved on or the autopilot changed
+      t.agents.stats.fallbacks++; this._botAct(p);
+    }));
     call.result.then((res) => t._guard(() => {
       if (settled) return;
       if (!this._agentFresh(ctx)) { settled = true; return; }
@@ -193,13 +225,28 @@ class Table {
       if (wait > 0) this._later(wait, () => settle(act));   // replaces the fallback timer
       else { this._clearTimer(); settle(act); }
     }));
-    return true;
+  }
+
+  /** Cancel a model request in flight for this player's seat (its cost stays charged). */
+  _cancelPendingFor(p) {
+    const h = this.hand;
+    if (this._pendingCall && h && h.toAct === p.seat) { this._pendingCall.cancel(); this._pendingCall = null; }
+  }
+
+  /** The autopilot changed while this table may be waiting on it: cancel and reschedule the turn. */
+  _autopilotChanged(p) {
+    const h = this.hand;
+    if (!h || h.finished || h.awaitingAdvance || h.toAct !== p.seat) return;
+    if (this._pendingCall) { this._pendingCall.cancel(); this._pendingCall = null; }
+    this._clearTimer();
+    this._afterChange();   // human timer starts fresh, or the autopilot takes the turn
   }
 
   _agentFresh(ctx) {
     const h = this.hand;
     return h === ctx.hand && h.actionSeq === ctx.seq && h.toAct === ctx.seat && !h.awaitingAdvance && !h.finished
-      && this.t.state === 'running' && !!this.seats[ctx.seat] && this.seats[ctx.seat].id === ctx.pid;
+      && this.t.state === 'running' && !!this.seats[ctx.seat] && this.seats[ctx.seat].id === ctx.pid
+      && (this.seats[ctx.seat].autopilotEpoch || 0) === ctx.epoch;
   }
 
   /** Apply a model's answer with the same legality rules as a human; correct illegal answers. */
@@ -287,10 +334,15 @@ class Table {
     if (!h || h.finished || h.awaitingAdvance) return 'No action is expected right now';
     const p = this.seats[h.toAct];
     if (!p || p.id !== playerId) return 'It is not your turn';
+    const hadAutopilot = !!p.autopilot;
+    if (hadAutopilot) this.t._endAutopilot(p, null, { quiet: true, noReschedule: true });   // acting yourself takes over
     try {
       this._apply(p, action);
     } catch (e) {
-      if (e.actionRefused) return e.message;
+      if (e.actionRefused) {
+        if (hadAutopilot) { this._clearTimer(); this._afterChange(); }   // the human turn timer takes over
+        return e.message;
+      }
       this.t.fail(e);   // a fault after the action was accepted: end this game cleanly, never leave it hanging
       return 'This game stopped because of an error on the server.';
     }
@@ -331,6 +383,8 @@ class Table {
         isButton: i === (h ? h.buttonSeat : this.buttonSeat),
         isSB: !!h && i === h.sbSeat, isBB: !!h && i === h.bbSeat,
         lastAction: h && h.lastAction && h.lastAction.seat === i ? h.lastAction.type : null,
+        ...(p.autopilot ? { autopilot: this.t.agents && this.t.agents.pausedReason(this.t.id, p.autopilot.tier)
+          ? 'built-in, Claude paused' : (p.autopilot.tier === 'sonnet' ? 'Claude Sonnet' : 'Claude Haiku') } : {}),
         ...(p.isBot && this.t.agentTier && this.t.agents ? { aiLabel: this.t.agents.labelFor(this.t.agentTier, this.t.id, this.t.humanPresent()) } : {}),
       };
     });
@@ -350,7 +404,7 @@ class Table {
 
 class Tournament extends EventEmitter {
   constructor({ format, name, startsInMs, clock = realClock, opts = {}, botOnlyAllowed = () => true,
-    agents = null, agentTier = null, agentTimeoutMs = 6000, presence = () => false }) {
+    agents = null, agentTier = null, agentTimeoutMs = 6000, presence = () => false, autopilotQuota = null }) {
     super();
     this.f = FORMATS[format];
     if (!this.f) throw new Error(`unknown format ${format}`);
@@ -371,13 +425,14 @@ class Tournament extends EventEmitter {
     this.botOnlyAllowed = botOnlyAllowed;
     // AI agent seats (PKG-005a): all unset when AI_AGENT_MODE=off
     if (agents) { this.agents = agents; this.agentTier = agentTier; this.agentTimeoutMs = agentTimeoutMs; this.presence = presence; }
+    if (agents && autopilotQuota) this.autopilotQuota = autopilotQuota;   // only when AI_AUTOPILOT=on
     this._startTimer = clock.setTimeout(() => this._guard(() => this._onTimer()), startsInMs);
     this._levelTimer = null;
   }
 
   /** A human is present: still in, not sitting out, and their browser is connected (design 7). */
   humanPresent() {
-    return this.players.some((p) => !p.isBot && p.place == null && !p.sittingOut && this.presence(p.id, this.id));
+    return this.players.some((p) => !p.isBot && p.place == null && !p.sittingOut && !p.autopilot && this.presence(p.id, this.id));
   }
 
   agentInfo() {
@@ -457,6 +512,54 @@ class Tournament extends EventEmitter {
 
   tableOf(playerId) {
     return this.tables.find((t) => t.phase !== 'closed' && t.players.some((p) => p.id === playerId)) || null;
+  }
+
+  // ---------- autopilot (PKG-005b) ----------
+  /** Switch autopilot for a player's own seat. tier: 'haiku' | 'sonnet' | 'off'. Returns an error or null. */
+  setAutopilot(playerId, tier, { clientKey = null } = {}) {
+    if (!this.autopilotQuota) return 'Autopilot is not available in this game';
+    if (!['haiku', 'sonnet', 'off'].includes(tier)) return 'Unknown autopilot setting';
+    if (this.state !== 'running') return 'This game is not running';
+    const p = this.players.find((x) => x.id === playerId && !x.isBot);
+    if (!p || p.place != null) return 'You are not playing in this game';
+    const now = this.clock.now();
+    if (p.autopilotChangedAt && now - p.autopilotChangedAt < 30_000) return 'You can change autopilot once every 30 seconds';
+    if (tier === 'off') {
+      if (!p.autopilot) return null;
+      p.autopilotChangedAt = now;
+      this._endAutopilot(p, null);
+      return null;
+    }
+    if (tier === 'sonnet' && this.agentTier !== 'sonnet') return 'Claude Sonnet autopilot is only available at Pro tables';
+    if (p.sittingOut) return 'Press "I\'m back" first';
+    if (!this.presence(p.id, this.id)) return 'Open the table to use autopilot';
+    if (!this.autopilotQuota.available(p, clientKey)) return 'Your autopilot limit for today is used up';
+    p.autopilotChangedAt = now;
+    p.autopilot = { tier, clientKey };
+    p.autopilotEpoch = (p.autopilotEpoch || 0) + 1;
+    this._autopilotLog(p, `${p.name} switched autopilot on (${tier === 'sonnet' ? 'Claude Sonnet' : 'Claude Haiku'})`);
+    const table = this.tables.find((tb) => tb.id === p.tableId);
+    if (table) table._autopilotChanged(p);
+    this.emit('update', { tournamentId: this.id, tableId: p.tableId });
+    return null;
+  }
+
+  _endAutopilot(p, reason, { quiet = false, noReschedule = false } = {}) {
+    if (!p.autopilot) return;
+    p.autopilot = null;
+    p.autopilotEpoch = (p.autopilotEpoch || 0) + 1;
+    if (!quiet) this._autopilotLog(p, `${p.name}'s autopilot is off${reason ? ` (${reason})` : ''}`);
+    const table = this.tables.find((tb) => tb.id === p.tableId);
+    if (table) {
+      if (noReschedule) table._cancelPendingFor(p); else table._autopilotChanged(p);
+    }
+    this.emit('update', { tournamentId: this.id, tableId: p.tableId });
+  }
+
+  _autopilotLog(p, line) {
+    const table = this.tables.find((tb) => tb.id === p.tableId);
+    if (!table) return;
+    if (table.hand) table.hand.log.push(line); else table.log.push(line);
   }
 
   sitIn(playerId) {
@@ -600,7 +703,10 @@ class Tournament extends EventEmitter {
       tables: this.tables.filter((t) => t.phase !== 'closed').map((t) => ({ id: t.id, no: t.no, players: t.players.length, isFinal: !!t.isFinal })),
       places: this.places.map((x) => ({ place: x.place, name: x.name, isBot: x.isBot, isYou: x.id === viewerId, pct: this.f.payouts[x.place - 1] || 0 })),
       leaderboard: this.remaining.slice().sort((a, b) => b.stack - a.stack).map((p) => ({ name: p.name, stack: p.stack, isBot: p.isBot, isYou: p.id === viewerId, tableNo: this.tables.find((t) => t.id === p.tableId)?.no })),
-      you: me ? { registered: true, place: me.place, stack: me.stack, tableId: me.place == null ? me.tableId || null : null, sittingOut: !!me.sittingOut } : null,
+      you: me ? {
+        registered: true, place: me.place, stack: me.stack, tableId: me.place == null ? me.tableId || null : null, sittingOut: !!me.sittingOut,
+        ...(this.autopilotQuota ? { autopilot: me.autopilot ? me.autopilot.tier : 'off', autopilotTiers: this.agentTier === 'sonnet' ? ['haiku', 'sonnet'] : ['haiku'] } : {}),
+      } : null,
       finishedAt: this.finishedAt, endReason: this.endReason || null,
       ...(this.agents ? {
         aiLevel: this.agentTier === 'sonnet' ? 'pro' : 'standard',

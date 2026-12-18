@@ -2,14 +2,15 @@
  * Component:    PokerMarshie web client
  * File:         public/app.js   (server: /opt/pokermarshie/public/app.js)
  * Purpose:      Lobby, waiting room and live poker table in the browser.
- * Version:      1.2.0
+ * Version:      1.3.0
  * Last updated: 2026-12-18
  * Author:       Claude (architect)
  * Description:  Plain JavaScript, no framework. Routes: #/ lobby, #/t/<id> a tournament
  *               (waiting room, then its table), #/t/<id>/<tableId> a specific table of
  *               an 18-player event. One Server-Sent Events stream feeds all live data.
  * Dependencies: browser APIs only
- * Change log:   1.2.0 2026-12-18 AI levels (Standard/Pro) and live AI labels when agents are on (PKG-005a)
+ * Change log:   1.3.0 2026-12-18 autopilot control and AI badge on autopilot seats (PKG-005b)
+ *               1.2.0 2026-12-18 AI levels (Standard/Pro) and live AI labels when agents are on (PKG-005a)
  *               1.1.0 2026-12-18 restart notice banner, cancelled/failed games (PKG-002)
  *               1.0.1 2026-12-18 reconnect the live stream with back-off after it is refused or lost (review N1)
  *               1.0.0 2026-12-18 first version
@@ -265,6 +266,7 @@ function tableHtml(tv) {
         <div class="nm" title="${esc(s.name)}">${esc(s.name)}${s.isBot ? '<span class="bot-mark" title="' + esc(s.aiLabel || s.profile) + '">AI</span>' : ''}</div>
         <div class="st">${s.stack === 0 && s.allIn ? 'All-in' : fmt(s.stack)}</div>
         ${s.sittingOut ? '<div class="tag">Sitting out</div>' : ''}
+        ${s.autopilot ? `<div class="tag"><span class="bot-mark">AI</span> Autopilot: ${esc(s.autopilot)}</div>` : ''}
         ${timer}
       </div>
       ${s.handName ? `<div class="hn">${esc(s.handName)}</div>` : ''}
@@ -341,6 +343,25 @@ function actionBar(tv, t) {
   });
 }
 
+const AP_LABEL = { off: 'Off', haiku: 'Claude Haiku', sonnet: 'Claude Sonnet' };
+function autopilotBar(t) {
+  const el = $('#autopilot');
+  if (!el) return;
+  const you = t.you;
+  const show = t.state === 'running' && you && you.place == null && Array.isArray(you.autopilotTiers);
+  el.hidden = !show;
+  if (!show) return;
+  const key = JSON.stringify([you.autopilot, you.autopilotTiers, you.sittingOut]);
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  const opts = ['off', ...you.autopilotTiers];
+  el.innerHTML = `<span class="msg">Autopilot${you.autopilot !== 'off' ? ' is playing your seat. Act yourself or switch it off to take over.' : ': let Claude play your seat while you watch. Everyone sees an AI badge.'}</span>
+    <div class="row-btns">${opts.map((o) => `<button class="btn small ${you.autopilot === o ? 'on' : ''}" data-ap="${o}" ${you.autopilot === o ? 'aria-pressed="true"' : ''}>${AP_LABEL[o]}</button>`).join('')}</div>`;
+  el.querySelectorAll('[data-ap]').forEach((b) => b.onclick = async () => {
+    try { await post(`/api/tournaments/${t.id}/autopilot`, { model: b.dataset.ap }); } catch (e) { toast(e.message); }
+  });
+}
+
 function ordinal(n) { const s = ['th', 'st', 'nd', 'rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
 
 function renderTournament() {
@@ -381,6 +402,7 @@ function renderTournament() {
         <div class="play-head"><h1 id="t-name"></h1><span class="sub" id="t-sub"></span><div class="table-tabs" id="tabs"></div></div>
         <div class="table-wrap" id="table"></div>
         <div class="actions" id="actions"></div>
+        <div class="autopilot" id="autopilot" hidden></div>
       </div>
       <aside class="side">
         <div class="box"><h2>Tournament</h2><dl class="facts" id="facts"></dl></div>
@@ -433,6 +455,7 @@ function renderTournament() {
     const k = $('#keep'); if (k) k.onclick = () => { S.dismissed = t.id; $('#ov').remove(); };
   }
   actionBar(tv, t);
+  autopilotBar(t);
   tick();
 }
 

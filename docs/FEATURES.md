@@ -1,6 +1,6 @@
 # Features record
 
-<!-- Component: PokerMarshie · File: docs/FEATURES.md · Version: 1.1.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
+<!-- Component: PokerMarshie · File: docs/FEATURES.md · Version: 1.2.0 · Last updated: 2026-12-18 · Author: Claude (architect) -->
 
 | Feature | Version | Status | Switch |
 |---|---|---|---|
@@ -15,4 +15,6 @@
 | Drain mode for restarts | 1.1.0 | Built, tested, off by default | `DRAIN_ON_SHUTDOWN` (PM decision) |
 | Fault isolation per game | 1.1.0 | Built, tested | always on |
 | Persistence, accounts, wallets | not started | needs design package | |
-| LLM agent players (Claude Haiku / Sonnet) | proposed | waiting for PM decision (API spend) | |
+| Claude AI levels: Standard (Haiku 5.5) and Pro (Sonnet 5.5) | 1.2.0 | Built, reviewed (general + money/security), off | `AI_AGENT_MODE` (PM decision) |
+| Autopilot for a player's own seat, with AI badge | 1.2.0 | Built, off | `AI_AUTOPILOT` (PM decision; needs `AI_AGENT_MODE=on`) |
+| Persistence (design v0.4.0 reviewed) | designed | waiting for PM decisions D1–D8 | `PERSISTENCE` (planned) |
