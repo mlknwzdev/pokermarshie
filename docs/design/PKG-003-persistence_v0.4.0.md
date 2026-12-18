@@ -61,7 +61,7 @@ tournament: id, name, format, state (registering|running|finished|failed|cancell
             level, levelEndsAtMs, startsAtMs, handCounter, snapshotSeq, savedAtMs
 players[]:  id, name, isBot, profile (bots), place|null, stackAtHandEnd, tableNo|null, seat|null,
             sittingOut, timeouts
-tables[]:   no, maxSeats, buttonSeat, handCount, phase (idle|waiting|closed), isFinal,
+tables[]:   no, maxSeats, buttonSeat, handCount, isFinal,
             phase (idle|hand|waiting|closed; 'hand' means a hand in progress or settled but pending), lastHandNo, pendingHandEnd {settledAtMs, pauseMs, busts[{playerId, startStack, position}]} | null
 registrations (state=registering): the human players[] entries
 lobby (one row, see section 5): per-format name counters
